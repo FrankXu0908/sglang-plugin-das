@@ -5199,3 +5199,12 @@ DeepEP transport, broad model accuracy and performance are unvalidated here.
 HCU 显式选择 Sage 时复用 SGLang 的 `SageAttentionBackend` 和定长 `forward`，
 变长调用使用 `sageattn_varlen`，按调用方的尾部 padding 标志清零。
 安装与组件配置见[安装说明](installation.md#hcu-sageattention-可选依赖)。
+
+## LTX-2 modulation 的实现归属
+
+LTX-2 modulation 的 HCU 兼容实现由 adapter 安装。它复用 SGLang 的
+modulation schema、fake handler 和数值门禁。当前 0.5.22 release 的
+diffusion 插件入口没有注册这组 modulation hook。
+
+迁移前的性能数据对应当时的插件工作树。迁移后的验证范围以 adapter
+的算子测试和分发记录为准。
