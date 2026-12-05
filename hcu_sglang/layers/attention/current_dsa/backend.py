@@ -32,7 +32,6 @@ from sglang.srt.layers.attention.dsa_backend import (
     TopkTransformMethod,
     TorchMemorySaverAdapter,
     Tuple,
-    _DSA_IMPL_T,
     _IS_GFX95,
     _KPoolForwardInputs,
     _cat,
@@ -40,9 +39,7 @@ from sglang.srt.layers.attention.dsa_backend import (
     _is_hip,
     _is_xpu,
     _resolve_dsa_triton_union,
-    _restore_trtllm_decode_dp_padding,
     _to_2d_context_lens,
-    _trim_trtllm_decode_dp_padding,
     _validate_flashmla_sparse_q8_backend,
     _validate_triton_sparse_mla_backend,
     compute_cu_seqlens,
@@ -51,12 +48,9 @@ from sglang.srt.layers.attention.dsa_backend import (
     concat_cast_kv_fp8_pad,
     dataclass,
     dcp_trtllm_sparse_attention,
-    dequantize_k_cache_paged,
     dsa_use_prefill_cp,
     envs,
-    flash_attn_varlen_func,
     gather_cast_kv_fp8_pad_paged,
-    gather_dequant_requant_fp8_paged,
     get_buffer,
     get_cp_strategy,
     get_dsa_index_kpool,
@@ -64,7 +58,6 @@ from sglang.srt.layers.attention.dsa_backend import (
     get_exec,
     get_parallel,
     get_platform,
-    get_schedule,
     get_spec,
     grow_multi_ctas_kv_counter_buffer_if_needed,
     is_cp_active,
@@ -86,6 +79,16 @@ from sglang.srt.layers.attention.dsa_backend import (
     should_use_dsa_fused_topk,
     torch,
 )
+# Optional/renamed symbols across sglang v0.5.22 / v0.5.23 / v1.0.0
+_DSA_IMPL_T = getattr(native, "_DSA_IMPL_T", object)
+_restore_trtllm_decode_dp_padding = getattr(native, "_restore_trtllm_decode_dp_padding", None)
+_trim_trtllm_decode_dp_padding = getattr(native, "_trim_trtllm_decode_dp_padding", None)
+dequantize_k_cache_paged = getattr(native, "dequantize_k_cache_paged", None) or getattr(
+    native, "dequantize_k_cache_paged_dsa", None
+)
+flash_attn_varlen_func = getattr(native, "flash_attn_varlen_func", None)
+gather_dequant_requant_fp8_paged = getattr(native, "gather_dequant_requant_fp8_paged", None)
+get_schedule = getattr(native, "get_schedule", None)
 from sglang.kernels.ops.attention.fixup_zero_kv import fixup_zero_kv_rows
 from sglang.kernels.ops.attention.dsa.triton_kernel import get_valid_kv_indices
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
@@ -4554,9 +4557,14 @@ class DeepseekSparseAttnMultiStepBackend:
         # This is 3x faster than calling the single-backend copy 3 times
         if self.speculative_num_steps > 3:
             try:
-                from sglang.kernels.ops.attention.fused_metadata_copy import (
-                    fused_metadata_copy_multi_cuda,
-                )
+                try:
+                    from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
+                        fused_metadata_copy_multi_cuda,
+                    )
+                except ImportError:
+                    from sglang.kernels.ops.attention.fused_metadata_copy import (
+                        fused_metadata_copy_multi_cuda,
+                    )
 
                 metadata0 = self.attn_backends[0].decode_cuda_graph_metadata[bs]
                 metadata1 = self.attn_backends[1].decode_cuda_graph_metadata[bs]

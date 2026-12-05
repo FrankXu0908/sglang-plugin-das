@@ -6,7 +6,24 @@ import torch
 import torch.nn as nn
 from sglang.kernels.fused_op import BaseFusedOp
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.attn import triton_create_paged_compress_data
-from sglang.kernels.ops.attention.dsv4.compress_old import CompressorDecodePlan, CompressorPrefillPlan, compress_forward, compress_fused_norm_rope_inplace
+try:
+    from sglang.kernels.ops.attention.dsv4.compress import CompressorDecodePlan, CompressorPrefillPlan, compress_forward
+except ImportError:
+    from sglang.kernels.ops.attention.dsv4.compress_old import CompressorDecodePlan, CompressorPrefillPlan, compress_forward, compress_fused_norm_rope_inplace
+else:
+    try:
+        from sglang.kernels.ops.attention.dsv4.compress import compress_fused_norm_rope_inplace
+    except ImportError:
+        # sglang v0.5.23 replaced the in-place fused norm+RoPE with
+        # compress_norm_rope_store (which also writes the KV cache). The legacy
+        # v4 HIP compressor below needs the old helper; fail only when reached,
+        # so the rest of the backend stays importable on v0.5.23/v1.0.0.
+        def compress_fused_norm_rope_inplace(*args, **kwargs):
+            raise ImportError(
+                "compress_fused_norm_rope_inplace was removed in sglang v0.5.23; "
+                "the DeepSeek v4 legacy HIP fused-compressor path is only "
+                "supported on sglang v0.5.22."
+            )
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.quant_k_cache import quant_to_nope_fp8_rope_bf16_pack_lightop, quant_to_nope_fp8_rope_bf16_pack_triton
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.bf16_fp32 import linear_bf16_fp32
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
@@ -23,7 +40,11 @@ from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.models.deepseek_v2 import _use_aiter
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import add_prefix, get_bool_env_var, is_hip, is_npu, set_weight_attrs
+from sglang.srt.utils import get_bool_env_var, is_hip, is_npu
+try:
+    from sglang.srt.layers.utils import add_prefix, set_weight_attrs
+except ImportError:
+    from sglang.srt.utils import add_prefix, set_weight_attrs
 from hcu_sglang.utils.detection import is_hcu as is_hcu
 _is_hcu = is_hcu()
 _is_hip = is_hip()
@@ -78,7 +99,14 @@ class CompressorBackendMixin:
         if _is_hip:
             if not is_paged:
                 raise NotImplementedError('HIP fused compressor expects paged metadata')
-            from sglang.kernels.ops.attention.dsv4.fused_compress_triton import hip_compress_forward, hip_compress_fused_norm_rope_hadamard_inplace, hip_compress_fused_norm_rope_inplace
+            try:
+                from sglang.kernels.ops.attention.dsv4.fused_compress_triton import hip_compress_forward, hip_compress_fused_norm_rope_hadamard_inplace, hip_compress_fused_norm_rope_inplace
+            except ImportError as exc:
+                # Upstream removed the HIP fused compressor kernels in sglang v0.5.23.
+                raise ImportError(
+                    "The DeepSeek v4 HIP fused compressor kernels (fused_compress_triton) "
+                    "were removed in sglang v0.5.23; this path is only supported on sglang v0.5.22."
+                ) from exc
             kv_compressed = hip_compress_forward(kv_score_buffer=kv_score_buffer, kv_score_input=kv_score_input, ape=ape, indices=indices, plan=plan, compress_ratio=compress_ratio, head_dim=head_dim, extra_data=extra_data)
             norm_eps = norm.variance_epsilon if hasattr(norm, 'variance_epsilon') else norm.eps
             if rotate:

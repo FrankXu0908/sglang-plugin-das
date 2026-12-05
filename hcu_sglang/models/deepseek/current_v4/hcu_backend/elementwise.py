@@ -79,7 +79,10 @@ def fused_rope_inplace(q: torch.Tensor, k: Optional[torch.Tensor], freqs_cis: to
         inverse: if True, apply inverse rotation (conjugate freqs)
     """
     if _is_hip or _is_xpu:
-        from sglang.kernels.ops.attention.deepseek_v4_rope import apply_rotary_emb_triton
+        try:
+            from sglang.kernels.ops.attention.dsv4.rope import apply_rotary_emb_triton
+        except ImportError:
+            from sglang.kernels.ops.attention.deepseek_v4_rope import apply_rotary_emb_triton
         apply_rotary_emb_triton(q, freqs_cis, positions=positions, inverse=inverse)
         if k is not None:
             apply_rotary_emb_triton(k, freqs_cis, positions=positions, inverse=inverse)

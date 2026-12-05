@@ -324,7 +324,10 @@ class MqaAttentionBase(nn.Module):
         if _is_hip or _is_hcu:
             _hip.init_wo_small_op_fusion(self)
 
-        from sglang.kernels.ops.attention.deepseek_v4_rope import precompute_freqs_cis
+        try:
+            from sglang.kernels.ops.attention.dsv4.rope import precompute_freqs_cis
+        except ImportError:
+            from sglang.kernels.ops.attention.deepseek_v4_rope import precompute_freqs_cis
 
         rope_theta, rope_scaling = get_rope_config(config)
         self.rope_scaling = dict(rope_scaling) if rope_scaling else None
@@ -640,9 +643,14 @@ class MQALayer(MqaAttentionBase):
         )
         self.mega_cos_sin_cache = None
         if self.use_mega_attention:
-            from sglang.kernels.ops.attention.deepseek_v4_rope import (
-                precompute_cos_sin_table,
-            )
+            try:
+                from sglang.kernels.ops.attention.dsv4.rope import (
+                    precompute_cos_sin_table,
+                )
+            except ImportError:
+                from sglang.kernels.ops.attention.deepseek_v4_rope import (
+                    precompute_cos_sin_table,
+                )
 
             self.mega_cos_sin_cache = precompute_cos_sin_table(**self.rope_kwargs)
         self.mega_wo_a = None
@@ -871,7 +879,10 @@ class MQALayer(MqaAttentionBase):
                 is_batch_invariant_mode_enabled()
                 or get_exec().deterministic.enable_deterministic_inference
             ):
-                from sglang.kernels.ops.layernorm.mxfp8_epilogue import rmsnorm_mxfp8
+                try:
+                    from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
+                except ImportError:
+                    from sglang.kernels.ops.layernorm.mxfp8_epilogue import rmsnorm_mxfp8
 
                 y, quant, scale = rmsnorm_mxfp8(
                     q, self.q_norm.weight, self.q_norm.variance_epsilon
@@ -1369,10 +1380,16 @@ class MQALayer(MqaAttentionBase):
         )
         kv: Optional[torch.Tensor]
 
-        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
-            is_unified_kv_fp8,
-            is_unified_kv_triton,
-        )
+        try:
+            from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+                is_unified_kv_fp8,
+                is_unified_kv_triton,
+            )
+        except ImportError:
+            from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
+                is_unified_kv_fp8,
+                is_unified_kv_triton,
+            )
 
         unified = is_unified_kv_triton()
         fp8_2buff = is_unified_kv_fp8()
@@ -1798,10 +1815,16 @@ class MQALayer(MqaAttentionBase):
                 )
             )
         )
-        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
-            is_unified_kv_fp8,
-            is_unified_kv_triton,
-        )
+        try:
+            from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+                is_unified_kv_fp8,
+                is_unified_kv_triton,
+            )
+        except ImportError:
+            from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
+                is_unified_kv_fp8,
+                is_unified_kv_triton,
+            )
 
         unified = is_unified_kv_triton()
         unified_fp8_verify = (

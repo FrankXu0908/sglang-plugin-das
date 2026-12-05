@@ -52,9 +52,14 @@ def commit_mamba_states_after_verify(
     ):
         if batch.forward_mode.is_idle() or accept_index.numel() == 0:
             return
-        from sglang.kernels.ops.attention.fla.gdn_replayssm_spec_fold import (
-            commit_gdn_replayssm_fold_after_verify,
-        )
+        try:
+            from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_fold import (
+                commit_gdn_replayssm_fold_after_verify,
+            )
+        except ImportError:
+            from sglang.kernels.ops.attention.fla.gdn_replayssm_spec_fold import (
+                commit_gdn_replayssm_fold_after_verify,
+            )
 
         spec_state = req_pool.get_speculative_mamba2_params_all_layers()
         state_batch_indices = req_pool.get_mamba_indices(batch.req_pool_indices)
@@ -88,10 +93,16 @@ def commit_mamba_states_after_verify(
     ):
         if batch.forward_mode.is_idle() or accept_index.numel() == 0:
             return
-        from sglang.kernels.ops.attention.fla.gdn_replayssm_spec_decode import (
-            commit_gdn_replayssm_circular,
-            commit_gdn_replayssm_spec,
-        )
+        try:
+            from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+                commit_gdn_replayssm_circular,
+                commit_gdn_replayssm_spec,
+            )
+        except ImportError:
+            from sglang.kernels.ops.attention.fla.gdn_replayssm_spec_decode import (
+                commit_gdn_replayssm_circular,
+                commit_gdn_replayssm_spec,
+            )
         from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
             fused_conv_window_scatter_with_mask,
         )

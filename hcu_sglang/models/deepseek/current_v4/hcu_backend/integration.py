@@ -596,7 +596,16 @@ def register_hooks():
     # Import the complete owned graph before applying class replacements.
     owned={module:import_module(module) for _,module,_ in _FORMAL+_COMPATIBILITY}
     for original,module,name in _COMPATIBILITY:
-        target=import_module(original)
+        try:
+            target=import_module(original)
+        except ModuleNotFoundError as exc:
+            # Upstream dropped this module (e.g. dsv4.quant_k_cache and
+            # dsv4_attn_metadata_kernels in v0.5.23+): nothing to backfill.
+            # Only skip when the module itself is the missing name, so a broken
+            # dependency inside it still surfaces.
+            if exc.name==original:
+                continue
+            raise
         if not hasattr(target,name):
             setattr(target,name,getattr(owned[module],name))
     for target,module,name in _FORMAL:

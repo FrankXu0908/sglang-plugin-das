@@ -231,9 +231,10 @@ def around_dispatch_validation(original, server_args):
     return result
 
 
-def around_info_init(original, cls, layer_id):
+def around_info_init(original, cls, layer_id, **kwargs):
+    # sglang v1.0.0 adds is_draft; the HCU dispatch info is per layer only.
     if not is_hcu():
-        return original(cls, layer_id)
+        return original(cls, layer_id, **kwargs)
     from hcu_sglang.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
     return ExpertLocationDispatchInfo.init_new(layer_id)
 

@@ -32,7 +32,7 @@ from hcu_sglang.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.utils.common import get_device_capability, is_cuda
+from sglang.srt.utils import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
     from hcu_sglang.kernels.ops.muse_spark.fi_trtllm_moe_finalize_with_rmsnorm_cutedsl import (

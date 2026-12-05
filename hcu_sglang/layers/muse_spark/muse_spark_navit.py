@@ -23,7 +23,11 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import add_prefix, is_cpu
+from sglang.srt.utils import is_cpu
+try:
+    from sglang.srt.layers.utils import add_prefix
+except ImportError:
+    from sglang.srt.utils import add_prefix
 
 
 def pad_navit_for_unaligned_cpu_tp(

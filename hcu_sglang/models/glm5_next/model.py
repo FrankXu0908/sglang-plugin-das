@@ -132,14 +132,12 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2MoE as ModelNextMoe
 from hcu_sglang.models.glm5_next.vision import Glm5NextVisionModel
 from hcu_sglang.models.glm5_next.visual import GlmVisualEncoderMixin
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils.common import (
-    BumpAllocator,
-    LazyValue,
-    add_prefix,
-    log_info_on_rank0,
-    make_layers,
-    set_weight_attrs,
-)
+from sglang.srt.utils import BumpAllocator, LazyValue, log_info_on_rank0
+try:
+    from sglang.srt.layers.utils import add_prefix, set_weight_attrs
+    from sglang.srt.layers.utils.layer_list import make_layers
+except ImportError:
+    from sglang.srt.utils import add_prefix, make_layers, set_weight_attrs
 
 if _use_aiter_gfx95:
     from sglang.srt.layers.rocm_linear_utils import (

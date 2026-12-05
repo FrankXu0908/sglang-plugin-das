@@ -27,12 +27,13 @@
       "source": "python/sglang/srt/layers/attention/dsa/dsa_backend_mtp_precompute.py",
       "owned": "hcu_sglang/layers/attention/current_dsa/dsa_backend_mtp_precompute.py",
       "source_ast_sha256": "1d5219bb0a4f412f9423b007285b6f8f8670ae35ea43e091627e3095e1126074",
-      "owned_ast_sha256": "1d5219bb0a4f412f9423b007285b6f8f8670ae35ea43e091627e3095e1126074",
+      "owned_ast_sha256": "fbe805ac6d779676d9b174ad8866e308c6d3ab31aaacc0eefe97b6372044838a",
       "callers": [
         "hcu_sglang/layers/attention/current_dsa/dsa_metadata_manager.py",
         "hcu_sglang/layers/attention/current_dsa/dsa_indexer_metadata.py",
         "hcu_sglang/layers/attention/current_dsa/backend.py"
-      ]
+      ],
+      "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
     },
     {
       "source": "python/sglang/srt/layers/attention/dsa/flashmla_backend.py",
@@ -177,10 +178,11 @@
       "source": "python/sglang/srt/layers/attention/dsa/dsa_metadata_manager.py",
       "owned": "hcu_sglang/layers/attention/current_dsa/dsa_metadata_manager.py",
       "source_ast_sha256": "caae2fababdd1bfb1773a5aabe6a6c0b72c50df23dad0591c5d10660fa11450c",
-      "owned_ast_sha256": "caae2fababdd1bfb1773a5aabe6a6c0b72c50df23dad0591c5d10660fa11450c",
+      "owned_ast_sha256": "f5291bbf25f124345f76dcccfc881cb4e570e56f388d0776e189937f62b059e5",
       "callers": [
         "hcu_sglang/layers/attention/current_dsa/backend.py"
-      ]
+      ],
+      "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
     },
     {
       "source": "python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py",
@@ -217,13 +219,13 @@
       "source": "python/sglang/srt/layers/attention/dsv4/dsv41_sparse.py",
       "owned": "hcu_sglang/models/deepseek/current_v4/hcu_backend/dsv41_sparse.py",
       "source_ast_sha256": "09c6de114d2c3bf95c1b63ac38e7e007f5fbfa758f317f5a9936105c99b73245",
-      "owned_ast_sha256": "b2813138159be150d66ebadec60fbb4bb624ce73d1fcc279ce97c3af377b991a",
+      "owned_ast_sha256": "c4a6408cb24dedb3376f398db7217bc17595e6263d0a5cf4b51d10cb874663cb",
       "callers": [
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/integration.py",
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py",
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/scoring.py"
       ],
-      "adaptation": "Integrated proj/deepseek4.1 sparse prefill and CP projection updates (4a41f7b)."
+      "adaptation": "Integrated proj/deepseek4.1 sparse prefill and CP projection updates (4a41f7b). sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
     },
     {
       "source": "python/sglang/srt/layers/attention/dsv4/hcu_int8_index_k_cache.py",
@@ -258,31 +260,33 @@
       "source": "python/sglang/srt/layers/attention/dsv4/sparse_prefill_utils.py",
       "owned": "hcu_sglang/models/deepseek/current_v4/hcu_backend/sparse_prefill_utils.py",
       "source_ast_sha256": "5e188f7376e49f178233a14e54d6f20a273ff826b65de0ca3e882285b7c46bd9",
-      "owned_ast_sha256": "003ab31fa08703e34fb5b8611b23527abce4b70f21512871b849ac4073a7da97",
+      "owned_ast_sha256": "a5e34c66b41b5a84d37b83814d207c02640254f7a28d30777156c076a00254eb",
       "callers": [
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/integration.py",
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py"
       ],
-      "adaptation": "Integrated proj/deepseek4.1 sparse prefill utility updates (4a41f7b)."
+      "adaptation": "Integrated proj/deepseek4.1 sparse prefill utility updates (4a41f7b). sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
     },
     {
       "source": "python/sglang/srt/layers/attention/dsv4/v41_indexer/sparse_table.py",
       "owned": "hcu_sglang/models/deepseek/current_v4/hcu_backend/sparse_table.py",
       "source_ast_sha256": "0049e084a90ded7ccd166d9df7e50b0fcb64cb2b4132353b45b2e0fa6db94daf",
-      "owned_ast_sha256": "0049e084a90ded7ccd166d9df7e50b0fcb64cb2b4132353b45b2e0fa6db94daf",
+      "owned_ast_sha256": "010725996068d5cb063ea289353b8cae08ce73f9f1cad0c1d2ad5018e1855524",
       "callers": [
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/integration.py",
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py"
-      ]
+      ],
+      "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
     },
     {
       "source": "python/sglang/srt/layers/attention/hcu_mla_backend.py",
       "owned": "hcu_sglang/layers/attention/hcu_mla_backend.py",
       "source_ast_sha256": "3443ae01c2e8e10c5cf54da695467192e80d38255b259312ab8f94d12e1dabcd",
-      "owned_ast_sha256": "3443ae01c2e8e10c5cf54da695467192e80d38255b259312ab8f94d12e1dabcd",
+      "owned_ast_sha256": "7cec621ce5143f0d3abd7852656db0059f59dca8a99f16452c736efa9d216f73",
       "callers": [
         "hcu_sglang/layers/attention/hcu_mla_registry.py"
-      ]
+      ],
+      "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
     },
     {
       "source": "python/sglang/srt/layers/attention/linear/kernels/kda_hcu.py",
@@ -297,12 +301,12 @@
       "source": "python/sglang/srt/layers/quantization/slimquant_w4a8_marlin.py",
       "owned": "hcu_sglang/layers/quantization/slimquant_w4a8_marlin.py",
       "source_ast_sha256": "701c5f07613aa0a64030b73ea40e45b092aec8ad9ab8ce2d7465e957e6c892ce",
-      "owned_ast_sha256": "03d6c2d7e39e6f97c83c3820e6c4d1770cb0470b0952eec2bd02b7c8c1f7765b",
+      "owned_ast_sha256": "191fd1127398c8c4ee04f7a6ca1bd0f5558d51d05d9fc4a3b3f29c515e928f20",
       "callers": [
         "hcu_sglang/layers/quantization/slimquant_w4a8.py",
         "hcu_sglang/layers/quantization/registry.py"
       ],
-      "adaptation": "Owned AST moved on from source_head through GLM-5.3 CT W4A8 integration (PR #23, 82b8609); Kimi W4A8 triton MoE SituGLU (ba71325); HY4 compressed-tensors W4A8 checkpoints (PR #39, 9543829); Qwen3.8-Flash-Next W4A8 and INT8 PLE (PR #14, d78af8c); SlimQuant DeepEP HIPC and DSpark runtime paths (PR #44, 6769d89); release-to-main picks #68/#37/#69/#65 (PR #79, 1857497); HYV4 packed W4A8 experts through HCU DeepEP (f821d11); MiniMax-M3.1 wiring (346ea3e); W4A8 prefill activation fusion (8384ef7); us-sync #121 then brought the release-line #112 version of the owned file, row re-pinned at the #125 merge follow-up.; Port #113: extract shared apply_w4a8_marlin_lightop() helper for GLM CT W4A8 TP8 LightOp MoE; Integrated proj/deepseek4.1 #153 HiSparse DSPARK / W4A8 updates while preserving main situ/TP helpers."
+      "adaptation": "Owned AST moved on from source_head through GLM-5.3 CT W4A8 integration (PR #23, 82b8609); Kimi W4A8 triton MoE SituGLU (ba71325); HY4 compressed-tensors W4A8 checkpoints (PR #39, 9543829); Qwen3.8-Flash-Next W4A8 and INT8 PLE (PR #14, d78af8c); SlimQuant DeepEP HIPC and DSpark runtime paths (PR #44, 6769d89); release-to-main picks #68/#37/#69/#65 (PR #79, 1857497); HYV4 packed W4A8 experts through HCU DeepEP (f821d11); MiniMax-M3.1 wiring (346ea3e); W4A8 prefill activation fusion (8384ef7); us-sync #121 then brought the release-line #112 version of the owned file, row re-pinned at the #125 merge follow-up.; Port #113: extract shared apply_w4a8_marlin_lightop() helper for GLM CT W4A8 TP8 LightOp MoE; Integrated proj/deepseek4.1 #153 HiSparse DSPARK / W4A8 updates while preserving main situ/TP helpers. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
     }
   ]
 }

@@ -1,15 +1,16 @@
 import torch
 
 
-def compute_lm_head(original, self, hidden_states, lm_head, embedding_bias=None):
+def compute_lm_head(original, self, hidden_states, lm_head, embedding_bias=None, **kwargs):
     from .channelwise_fp8 import ChannelwiseFp8Method
 
     method = getattr(lm_head, "quant_method", None)
-    if self.use_fp32_lm_head and isinstance(method, ChannelwiseFp8Method):
+    # An out= buffer (sglang v1.0.0) is only honoured by the original path.
+    if self.use_fp32_lm_head and isinstance(method, ChannelwiseFp8Method) and not kwargs:
         return method.apply_with_output_dtype(
             lm_head, hidden_states, embedding_bias, output_dtype=torch.float32
         )
-    return original(self, hidden_states, lm_head, embedding_bias)
+    return original(self, hidden_states, lm_head, embedding_bias, **kwargs)
 
 
 def init_lora_head(original, self, base_layer, lora_backend):

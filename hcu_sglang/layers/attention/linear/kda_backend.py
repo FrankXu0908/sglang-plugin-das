@@ -350,9 +350,14 @@ class _KdaMethods:
             and verify_backend.is_triton()
             and self.kernel_dispatcher.verify_kernel.supports_fused_chain_verify
         ):
-            from sglang.kernels.ops.attention.fla.fused_kda_conv_recurrent_verify import (
-                fused_kda_conv_gating_verify,
-            )
+            try:
+                from sglang.kernels.ops.attention.linear.fused_kda_conv_recurrent_verify import (
+                    fused_kda_conv_gating_verify,
+                )
+            except ImportError:
+                from sglang.kernels.ops.attention.fla.fused_kda_conv_recurrent_verify import (
+                    fused_kda_conv_gating_verify,
+                )
 
             self._fused_chain_verify_fn = fused_kda_conv_gating_verify
             rank0_log("KDA fused chain-verify kernel enabled (topk==1 path).")
@@ -2161,6 +2166,15 @@ def register_hooks():
     K._hcu_causal_conv1d_update = _hcu_causal_conv1d_update
     K._run_causal_conv1d_fn = _run_causal_conv1d_fn
     K._run_causal_conv1d_update = _run_causal_conv1d_update
+    # The bound forward_decode body references the gfx950 fused-decode module.
+    # sglang v0.5.22 imported it at module top; v0.5.23+/v1.0.0 moved to per-layer
+    # `_k3_hip_fused_decode_ops` injection and dropped that global, so _bind would
+    # report it missing. Import the submodule (still public API, kimi_k3.py does
+    # the same) so the v0.5.22-shaped body binds on every version.
+    if "kda_fused_decode_aiter_hip" not in vars(K):
+        from sglang.kernels.ops.attention import kda_fused_decode_aiter_hip
+
+        K.kda_fused_decode_aiter_hip = kda_fused_decode_aiter_hip
     # The upstream module resolves this global at call time and expects the
     # platform to override it; our wrapper falls back to the original.
     K.causal_conv1d_update = _run_causal_conv1d_update

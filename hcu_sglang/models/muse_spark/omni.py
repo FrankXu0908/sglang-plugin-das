@@ -38,7 +38,11 @@ from sglang.srt.multimodal.mm_utils import (
     get_dp_encoder_lb_assignment,
 )
 from sglang.srt.runtime_context import get_disagg, get_mm, get_parallel
-from sglang.srt.utils import add_prefix, is_cpu
+from sglang.srt.utils import is_cpu
+try:
+    from sglang.srt.layers.utils import add_prefix
+except ImportError:
+    from sglang.srt.utils import add_prefix
 
 
 def _run_dp_sharded_encode(

@@ -31,7 +31,11 @@ from sglang.srt.state_capturer.indexer_topk import (
     maybe_capture_indexer_topk,
 )
 from hcu_sglang.utils.detection import is_hcu
-from sglang.srt.utils import add_prefix, ceil_align, get_bool_env_var, is_cuda, is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import ceil_align, get_bool_env_var, is_cuda, is_gfx95_supported, is_hip, is_npu
+try:
+    from sglang.srt.layers.utils import add_prefix
+except ImportError:
+    from sglang.srt.utils import add_prefix
 
 logger = logging.getLogger(__name__)
 
@@ -62,10 +66,16 @@ if _is_hcu:
         hadamard_transform_optimized,
     )
 else:
-    from sglang.kernels.ops.attention.fused_store_index_cache import (
-        can_use_dsa_fused_store,
-        fused_store_index_k_cache,
-    )
+    try:
+        from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
+            can_use_dsa_fused_store,
+            fused_store_index_k_cache,
+        )
+    except ImportError:
+        from sglang.kernels.ops.attention.fused_store_index_cache import (
+            can_use_dsa_fused_store,
+            fused_store_index_k_cache,
+        )
 
 _use_fast_hadamard_transform = get_bool_env_var("SGLANG_USE_FAST_HADAMARD_TRANSFORM")
 if _is_hcu and _use_fast_hadamard_transform:
@@ -1421,7 +1431,14 @@ class Indexer(MultiPlatformOp):
         layer_id: int,
     ) -> Optional[torch.Tensor]:
         if not _is_npu:
-            from sglang.kernels.ops.attention.dsa.tilelang_kernel import fp8_index
+            try:
+                from sglang.kernels.ops.attention.dsa.tilelang_kernel import fp8_index
+            except ImportError as exc:
+                # Upstream removed the TileLang fp8_index in sglang v0.5.23.
+                raise ImportError(
+                    "GLM5-Next ragged fp8 index needs the TileLang fp8_index kernel, "
+                    "which sglang removed in v0.5.23; this path is only supported on sglang v0.5.22."
+                ) from exc
 
         page_size = get_token_to_kv_pool().page_size
         assert page_size == 64, "only support page size 64"
@@ -1624,7 +1641,10 @@ class Indexer(MultiPlatformOp):
     ) -> Optional[torch.Tensor]:
         act_quant = None
         if _is_hip and not _is_hcu:
-            from sglang.kernels.ops.attention.dsa.tilelang_kernel import act_quant
+            try:
+                from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant
+            except ImportError:
+                from sglang.kernels.ops.attention.dsa.tilelang_kernel import act_quant
         elif not _is_npu and not _is_hcu:
             from hcu_sglang.layers.attention.glm5_next.triton_kernel import act_quant
         if TYPE_CHECKING:

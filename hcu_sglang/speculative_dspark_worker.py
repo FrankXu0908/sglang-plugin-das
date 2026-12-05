@@ -645,7 +645,10 @@ class _ModelMethods:
             if self.hc_pre_from_prev_sublayer:
                 pre, x = x.pre, x.residual
         if self.hc_pre_from_prev_sublayer:
-            from sglang.kernels.ops.layernorm.mhc import hc_combine
+            try:
+                from sglang.kernels.ops.elementwise.hc_combine import hc_combine
+            except ImportError:
+                from sglang.kernels.ops.layernorm.mhc import hc_combine
 
             x = hc_combine(x.flatten(1).float(), pre, self.hc_mult, x.dtype)
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
@@ -2520,6 +2523,38 @@ def register_hooks():
     C.use_empty_draft_model_for_pp_prefill = use_empty_draft_model_for_pp_prefill
     M._is_hcu = is_hcu()
     M.Fp8LinearMethod = Fp8LinearMethod
+    # Bound method bodies call this helper by global name. sglang v0.5.22
+    # imported it at the top of deepseek_v4_dspark; v0.5.23+/v1.0.0 moved it to
+    # layers.moe.utils, so the globals().update above no longer carries it and
+    # _bind would report it missing. Resolve it here; _bind forwards it.
+    if "is_shared_experts_fusion_disabled" not in globals():
+        try:
+            from sglang.srt.layers.moe.utils import is_shared_experts_fusion_disabled as _fusion_disabled
+        except ImportError:
+            from sglang.srt.models.deepseek_v4 import is_shared_experts_fusion_disabled as _fusion_disabled
+        globals()["is_shared_experts_fusion_disabled"] = _fusion_disabled
+    # Same story for three more names the bound bodies resolve as globals:
+    #   _is_hip -- dspark_worker_v2 dropped its module constant in v0.5.23+.
+    #   prepare_mamba_track_for_verify -- still in spec_utils, no longer
+    #     re-exported by dspark_worker_v2 in v1.0.0.
+    #   draft_is_deepseek_v4 -- removed in v1.0.0, where upstream's own
+    #     __init__ derives _draft_is_moe from draft_uses_compressed_kv_attention
+    #     instead; follow the same-version upstream predicate.
+    if "_is_hip" not in globals():
+        from sglang.srt.utils import is_hip as _is_hip_fn
+
+        globals()["_is_hip"] = _is_hip_fn()
+    if "prepare_mamba_track_for_verify" not in globals():
+        from sglang.srt.speculative.spec_utils import prepare_mamba_track_for_verify as _prepare_mamba
+
+        globals()["prepare_mamba_track_for_verify"] = _prepare_mamba
+    if "draft_is_deepseek_v4" not in globals():
+        from sglang.srt.speculative.dspark_components import dspark_config as _dc
+
+        if hasattr(_dc, "draft_is_deepseek_v4"):
+            globals()["draft_is_deepseek_v4"] = _dc.draft_is_deepseek_v4
+        else:
+            globals()["draft_is_deepseek_v4"] = _dc.draft_uses_compressed_kv_attention
     for name in ("inverse_transform_scale_ue8m0", "transform_scale_ue8m0", "_BlockFp8LinearSlice", "DSparkV4StageMixin", "DSparkV4PlatformStage", "DSparkV4Stage", "NonCudaDSparkMixin", "DeepseekV4PlatformDecoderLayer", "DSparkAttention", "use_empty_draft_model_for_pp_prefill"):
         setattr(M, name, globals()[name])
     W._is_hcu = is_hcu()

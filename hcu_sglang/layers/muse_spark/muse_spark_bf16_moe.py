@@ -26,7 +26,11 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from hcu_sglang.layers.muse_spark.muse_spark_fp4_moe import (
     finalize_with_post_expert_norm,
 )
-from sglang.srt.utils.common import next_power_of_2, set_weight_attrs
+from sglang.srt.utils import next_power_of_2
+try:
+    from sglang.srt.layers.utils import set_weight_attrs
+except ImportError:
+    from sglang.srt.utils import set_weight_attrs
 
 logger = logging.getLogger(__name__)
 

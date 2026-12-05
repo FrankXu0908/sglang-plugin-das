@@ -10,7 +10,7 @@ from sglang.srt.model_executor.pool_configurator import (
 from sglang.srt.runtime_context import (get_disagg, get_exec, get_memory,
     get_parallel, get_schedule, get_spec, max_speculative_num_draft_tokens)
 from sglang.srt.environ import envs
-from sglang.srt.utils.common import ceil_align, ceil_div, is_hip, is_npu
+from sglang.srt.utils import ceil_align, ceil_div, is_hip, is_npu
 from hcu_sglang.config import cp_cache_layer_split_enabled
 from hcu_sglang.utils.detection import is_hcu
 from hcu_sglang.mem_cache.hcu_v4_pool import (
@@ -45,10 +45,16 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         self.qk_rope_head_dim = cfg.qk_rope_head_dim
         self.indexer_head_dim = cfg.index_head_dim
         self.attn_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
-            is_unified_kv_fp8,
-            is_unified_kv_triton,
-        )
+        try:
+            from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+                is_unified_kv_fp8,
+                is_unified_kv_triton,
+            )
+        except ImportError:
+            from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
+                is_unified_kv_fp8,
+                is_unified_kv_triton,
+            )
         from hcu_sglang.mem_cache.hcu_v4_pool import (
             dsv4_unified_row_bytes,
         )

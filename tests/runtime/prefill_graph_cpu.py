@@ -171,5 +171,43 @@ class PrefillGraphCpuTests(unittest.TestCase):
                 else:self.assertEqual(obj._execute_body_capture(live,static,4,2,object()).shape,(4,2))
             self.assertEqual(counter.item(),2);self.assertEqual(events,['replay']);self.assertIs(layer.forward,original);self.assertFalse(P.is_in_prefill_graph_scope())
 
+    def test_cp_bcg_block_follows_the_installed_release(self):
+        # The eligibility test comes from layers.cp.bcg on every release (the
+        # runner module's alias is gone since v0.5.23). v0.5.22/v0.5.23 drop
+        # the fixed context limit, then build the CP input; v1.0.0 builds it
+        # first and keeps the limit when its type supports one (dsv4).
+        from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
+        from hcu_sglang import prefill_graph_runner as O
+        self.assertIs(O.supports_prefill_cp_bcg,supports_prefill_cp_bcg)
+        self.assertNotIn('should_enable_cp_bcg_capture',vars(O))
+        v100=hasattr(N.PrefillCPBCGInput,'supports_max_context_size')
+        reason='CP breakable prefill CUDA graph'
+        for supports in ([True,False] if v100 else [None]):
+            events=[];created=S(supports_max_context_size=supports)
+            def ignore(reason):events.append(('ignore',reason));obj.max_context_size=None
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(O,'supports_prefill_cp_bcg',lambda server_args:True))
+                stack.enter_context(patch.object(N,'filter_prefill_cp_bcg_capture_num_tokens',lambda tokens,server_args:['filtered']+list(tokens)))
+                stack.enter_context(patch.object(N.PrefillCPBCGInput,'create',classmethod(lambda cls,runner:events.append('create') or created)))
+                stack.enter_context(patch.object(N,'get_parallel',lambda:S(cp_strategy='zigzag',attn_cp_size=2)))
+                stack.enter_context(patch.object(N.logger,'info'))
+                obj=self.runner(backend=object.__new__(N.BreakableCudaGraphBackend),max_context_size=4096,capture_num_tokens=[8,16])
+                obj._ignore_max_context_size=ignore
+                obj._configure_cp_bcg_capture(S())
+            self.assertTrue(obj.enable_cp_bcg_capture);self.assertEqual(obj.capture_num_tokens,['filtered',8,16]);self.assertIs(obj.prefill_cp_bcg_input,created)
+            expected=[('ignore',reason),'create'] if not v100 else ['create'] if supports else ['create',('ignore',reason)]
+            self.assertEqual(events,expected);self.assertEqual(obj.max_context_size,4096 if v100 and supports else None)
+        # ineligible config: the predicate alone decides, nothing else is touched
+        with patch.object(O,'supports_prefill_cp_bcg',lambda server_args:False):
+            obj=self.runner(backend=object.__new__(N.BreakableCudaGraphBackend),max_context_size=4096,capture_num_tokens=[8,16])
+            obj._ignore_max_context_size=lambda reason:self.fail('limit dropped for an ineligible config')
+            obj._configure_cp_bcg_capture(S())
+        self.assertFalse(obj.enable_cp_bcg_capture);self.assertEqual(obj.max_context_size,4096);self.assertEqual(obj.capture_num_tokens,[8,16])
+        # a non-breakable backend is never eligible, whatever the predicate says
+        with patch.object(O,'supports_prefill_cp_bcg',lambda server_args:True):
+            obj=self.runner(backend=object.__new__(N.FullCudaGraphBackend),max_context_size=4096,capture_num_tokens=[8,16])
+            obj._configure_cp_bcg_capture(S())
+        self.assertFalse(obj.enable_cp_bcg_capture)
+
 
 if __name__=='__main__':unittest.main()

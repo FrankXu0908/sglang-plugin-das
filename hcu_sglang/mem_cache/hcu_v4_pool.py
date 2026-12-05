@@ -65,7 +65,10 @@ from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import get_exec, get_platform, get_spec
 from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
 from hcu_sglang.utils.detection import is_hcu as is_hcu
-from sglang.srt.utils.common import get_cuda_graph_max_batch_size
+try:
+    from sglang.srt.layers.dp_attention import get_cuda_graph_max_batch_size
+except ImportError:
+    from sglang.srt.utils import get_cuda_graph_max_batch_size
 
 dsv4_main_kv_store = import_kvcache_ops(
     "dsv4_main_kv_store", "sglang.kernels.ops.attention.dsv4.index_buf_accessor"
@@ -197,9 +200,14 @@ def get_swa_ring_size(sliding_window: int, is_speculative: bool = False) -> int:
 def resolve_unified_kv_fp8(unified_fp8: Optional[bool] = None) -> bool:
     """Per-pool fp8 layout; None follows SGLANG_DSV4_UNIFIED_KV_FP8. False keeps this
     pool bf16 while target fused-Q still keys off the global switch."""
-    from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
-        is_unified_kv_fp8,
-    )
+    try:
+        from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+            is_unified_kv_fp8,
+        )
+    except ImportError:
+        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
+            is_unified_kv_fp8,
+        )
 
     return is_unified_kv_fp8() if unified_fp8 is None else bool(unified_fp8)
 
@@ -917,9 +925,14 @@ class DeepSeekV4IndexerPool(KVCache):
         if self.uses_aiter_fp4_layout:
             # the FlyDSL kernels read the fp4 payload and the packed ue8m0 scales
             # from two buffers
-            from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
-                store_fp4_index_k_cache_split,
-            )
+            try:
+                from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache_hip import (
+                    store_fp4_index_k_cache_split,
+                )
+            except ImportError:
+                from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
+                    store_fp4_index_k_cache_split,
+                )
 
             return store_fp4_index_k_cache_split(
                 cache_k,
@@ -930,9 +943,14 @@ class DeepSeekV4IndexerPool(KVCache):
                 rne=self.index_k_rne,
                 page8=self.index_k_page8,
             )
-        from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
-            store_fp4_index_k_cache,
-        )
+        try:
+            from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache import (
+                store_fp4_index_k_cache,
+            )
+        except ImportError:
+            from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+                store_fp4_index_k_cache,
+            )
 
         return store_fp4_index_k_cache(
             input=cache_k,
@@ -954,9 +972,14 @@ class DeepSeekV4IndexerPool(KVCache):
 
             return dsv41_gather_index_k_fp4(buf, slots, self.page_size)
         if buf.is_cuda:
-            from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
-                gather_fp4_index_k,
-            )
+            try:
+                from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache import (
+                    gather_fp4_index_k,
+                )
+            except ImportError:
+                from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+                    gather_fp4_index_k,
+                )
 
             return gather_fp4_index_k(buf, slots, page_size=self.page_size)
         slots = slots.to(torch.int64)
@@ -1098,10 +1121,16 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         )
         self.c4_logical_size = c4_logical_size
         self.c128_size = c128_size
-        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
-            is_unified_kv_fp8,
-            is_unified_kv_triton,
-        )
+        try:
+            from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+                is_unified_kv_fp8,
+                is_unified_kv_triton,
+            )
+        except ImportError:
+            from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
+                is_unified_kv_fp8,
+                is_unified_kv_triton,
+            )
 
         # Resolve the unified-kv gate before any sizing so the two cannot drift.
         self._unified_kv = is_unified_kv_triton()
@@ -2440,9 +2469,14 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         if _is_hcu and self.is_bf16_attention_kv_cache:
             # Uniform-FP8 (trtllm-gen): in-place norm + RoPE (kv is not read again),
             # then an e4m3 cast + scatter with per-tensor scale 1.0.
-            from sglang.kernels.ops.attention.deepseek_v4_rope import (
-                fused_norm_rope_inplace_triton,
-            )
+            try:
+                from sglang.kernels.ops.attention.dsv4.rope import (
+                    fused_norm_rope_inplace_triton,
+                )
+            except ImportError:
+                from sglang.kernels.ops.attention.deepseek_v4_rope import (
+                    fused_norm_rope_inplace_triton,
+                )
 
             fused_norm_rope_inplace_triton(
                 kv,

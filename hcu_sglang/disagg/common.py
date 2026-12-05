@@ -18,7 +18,11 @@ from sglang.srt.disaggregation.common.conn import (
     get_zmq_socket_on_host, NetworkAddress, logger,
 )
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll
-from sglang.srt.disaggregation.utils import DisaggregationMode, get_dsv41_spec_layout
+try:
+    from sglang.srt.disaggregation.mode import DisaggregationMode
+except ImportError:
+    from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.utils import get_dsv41_spec_layout
 from sglang.srt.configs.model_config import ModelConfig, is_deepseek_dsa, dsa_layer_skips_topk
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, linear_attn_tp_size
 from sglang.srt.server_args import ServerArgs

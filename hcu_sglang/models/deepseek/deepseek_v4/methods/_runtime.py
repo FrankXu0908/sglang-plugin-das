@@ -6,7 +6,7 @@ import sglang.srt.models.deepseek_v4 as _upstream
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     try_fused_hc_post_pre,
 )
-from sglang.srt.utils.common import is_sm120_supported
+from sglang.srt.utils import is_sm120_supported
 
 from hcu_sglang.models.deepseek.deepseek_v4 import constants as C
 

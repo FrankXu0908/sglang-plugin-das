@@ -28,7 +28,10 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sparse_linear_attn 
     SparseLinearAttentionMetadataBuilder,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
-from sglang.srt.utils import set_weight_attrs
+try:
+    from sglang.srt.layers.utils import set_weight_attrs
+except ImportError:
+    from sglang.srt.utils import set_weight_attrs
 
 
 class RocmSparseLinearAttentionBackend(AttentionBackend):

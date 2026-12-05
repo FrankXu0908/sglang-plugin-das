@@ -136,9 +136,14 @@ class DecoderReplayTail:
     ) -> bool:
         """Whether this step runs its tail layers from a graph; also reports the
         step's token count to the warm gate."""
-        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
-            is_unified_kv_triton,
-        )
+        try:
+            from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+                is_unified_kv_triton,
+            )
+        except ImportError:
+            from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
+                is_unified_kv_triton,
+            )
 
         self.runner.ready(num_tokens)
         return not (

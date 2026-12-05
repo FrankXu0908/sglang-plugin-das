@@ -16,7 +16,10 @@ _scratch_source = ContextVar("hcu_dsa_layer_split_scratch_source", default=None)
 def before_draft_alloc(self, *args, **kwargs):
     if not is_hcu():
         return
-    from sglang.srt.disaggregation.utils import DisaggregationMode
+    try:
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+    except ImportError:
+        from sglang.srt.disaggregation.utils import DisaggregationMode
     from hcu_sglang.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
 
     target_pool = self.target_worker.model_runner.token_to_kv_pool
@@ -33,11 +36,12 @@ def before_draft_alloc(self, *args, **kwargs):
         self.draft_runner.dsa_layer_split_scratch_source = target_pool
 
 
-def around_init_configurator(original, self):
+def around_init_configurator(original, self, *args, **kwargs):
+    # sglang v0.5.23+ passes draft_parallel_layout.
     source = getattr(self, "dsa_layer_split_scratch_source", None)
     token = _scratch_source.set(source)
     try:
-        return original(self)
+        return original(self, *args, **kwargs)
     finally:
         _scratch_source.reset(token)
 
@@ -69,7 +73,7 @@ def after_default_pool_init(result, configurator, kvc):
         get_glm_dsa_cp_layer_shard_info,
         get_layer_shard_range,
     )
-    from sglang.srt.utils.common import is_float4_e2m1fn_x2
+    from sglang.srt.utils import is_float4_e2m1fn_x2
 
     rank, shard_size = get_glm_dsa_cp_layer_shard_info(kvc)
     if (

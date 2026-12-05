@@ -24,7 +24,11 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.models.glm4v import Glm4vRMSNorm, Glm4vVisionPatchEmbed
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import add_prefix, is_npu
+from sglang.srt.utils import is_npu
+try:
+    from sglang.srt.layers.utils import add_prefix
+except ImportError:
+    from sglang.srt.utils import add_prefix
 
 
 @torch.compile

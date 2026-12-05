@@ -478,7 +478,7 @@ StandardTopKOutput = N.StandardTopKOutput
 StandardTopKOutputPacked = N.StandardTopKOutputPacked
 
 
-TritonKernelTopKOutput = N.TritonKernelTopKOutput
+TritonKernelTopKOutput = getattr(N, "TritonKernelTopKOutput", None)
 
 
 BypassedTopKOutput = N.BypassedTopKOutput
@@ -1331,9 +1331,15 @@ def fused_topk(
         elif packed_out is not None:
             # Fused gating + routed pack (SGLANG_OPT_LORA_FUSED_TOPK_PACK): one JIT kernel
             # writes topk_weights/topk_ids AND the FlashInfer packed topk in one launch.
-            from sglang.kernels.ops.lora.moe.trtllm_lora_temp.topk_softmax_pack import (
-                topk_softmax_pack,
-            )
+            try:
+                from sglang.kernels.ops.lora.moe.trtllm_lora_temp.topk_softmax_pack import (
+                    topk_softmax_pack,
+                )
+            except ImportError as exc:
+                # Removed upstream; fail only when this opt-in path is reached.
+                raise ImportError(
+                    "The LoRA fused topk-softmax pack kernel (trtllm_lora_temp) was removed in sglang v1.0.0; SGLANG_OPT_LORA_FUSED_TOPK_PACK is only supported on sglang v0.5.22/v0.5.23."
+                ) from exc
 
             topk_softmax_pack(
                 topk_weights,
@@ -2445,9 +2451,15 @@ def biased_grouped_topk_gpu(
                     and lora_envs.SGLANG_OPT_KIMI_GATE_BF16_INPUT.get()
                 )
             if _use_jit_bf16_gate:
-                from sglang.kernels.ops.lora.moe.trtllm_lora_temp.kimi_k2_moe_fused_gate import (
-                    kimi_k2_moe_fused_gate as _kimi_k2_moe_fused_gate,
-                )
+                try:
+                    from sglang.kernels.ops.lora.moe.trtllm_lora_temp.kimi_k2_moe_fused_gate import (
+                        kimi_k2_moe_fused_gate as _kimi_k2_moe_fused_gate,
+                    )
+                except ImportError as exc:
+                    # Removed upstream; fail only when this opt-in path is reached.
+                    raise ImportError(
+                        "The JIT Kimi K2 MoE fused gate (trtllm_lora_temp) was removed in sglang v1.0.0; SGLANG_OPT_USE_JIT_KERNEL_KIMI_GATE is only supported on sglang v0.5.22/v0.5.23."
+                    ) from exc
 
                 # bf16 pass-through: skip the two host-side fp32 upcast kernels.
                 return _kimi_k2_moe_fused_gate(
@@ -2946,9 +2958,15 @@ def _post_process_topk_ids(
             and envs.SGLANG_AITER_MEGA_RANK_SYNC.get()
             and layer_id is not None
         ):
-            from sglang.srt.eplb.eplb_map_record_fused import (
-                eplb_map_and_record_fused,
-            )
+            try:
+                from sglang.srt.eplb.eplb_map_record_fused import (
+                    eplb_map_and_record_fused,
+                )
+            except ImportError as exc:
+                # Removed upstream; fail only when this opt-in path is reached.
+                raise ImportError(
+                    "eplb_map_record_fused was removed in sglang v1.0.0; SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD is only supported on sglang v0.5.22/v0.5.23."
+                ) from exc
 
             if get_moe_a2a_backend().is_megamoe():
                 recorder = get_global_expert_distribution_recorder()

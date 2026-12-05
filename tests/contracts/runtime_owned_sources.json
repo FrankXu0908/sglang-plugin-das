@@ -363,8 +363,28 @@
       "target": "hcu_sglang/layers/attention/glm5_next/dsa_backend.py",
       "source": "python/sglang/srt/layers/attention/glm5_next/dsa_backend.py",
       "source_sha256": "9cbf93216b537f00cbe5a01e58c979ae0df6f04d94db68bd4eee3e7fce58cd04",
-      "target_sha256": "446b74e8fba99c8de8b170b5c5d8a9ee9fe6568f2b59212150f9e849c1705b01",
+      "target_sha256": "cb2d52e63b96041458a0e4d0d1ae542b1350298da443aef6a61c9a6d66806fd0",
       "reverse_replacements": [
+        [
+          "try:\n    from sglang.kernels.ops.attention.dsa.kpool_metadata.decode import (\n        fused_dsa_decode_metadata_kpool as fused_dsa_decode_metadata,\n    )\nexcept ImportError:\n    from sglang.kernels.ops.attention.dsa_kpool_metadata.decode import (\n        fused_dsa_decode_metadata,\n    )\n",
+          "from sglang.kernels.ops.attention.dsa_kpool_metadata.decode import (\n    fused_dsa_decode_metadata,\n)\n"
+        ],
+        [
+          ")\ntry:\n    from sglang.kernels.ops.attention.pad import seqlens_expand_triton\nexcept ImportError:\n    from sglang.kernels.ops.attention.utils import seqlens_expand_triton\n",
+          "    seqlens_expand_triton,\n)\n"
+        ],
+        [
+          "from sglang.srt.utils import print_warning_once\n",
+          "from sglang.srt.utils.common import print_warning_once\n"
+        ],
+        [
+          "                try:\n                    from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (\n                        fused_metadata_copy_cuda,\n                    )\n                except ImportError:\n                    from sglang.kernels.ops.attention.fused_metadata_copy import (\n                        fused_metadata_copy_cuda,\n                    )\n",
+          "                from sglang.kernels.ops.attention.fused_metadata_copy import (\n                    fused_metadata_copy_cuda,\n                )\n"
+        ],
+        [
+          "                    try:\n                        from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (\n                            fused_metadata_copy_multi_cuda,\n                        )\n                    except ImportError:\n                        from sglang.kernels.ops.attention.fused_metadata_copy import (\n                            fused_metadata_copy_multi_cuda,\n                        )\n",
+          "                    from sglang.kernels.ops.attention.fused_metadata_copy import (\n                        fused_metadata_copy_multi_cuda,\n                    )\n"
+        ],
         [
           "        if not forward_mode.is_decode_or_idle():\n            metadata.dsa_cu_seqlens_k[1 : 1 + seqlens_expanded_size].copy_(\n                torch.cumsum(dsa_cache_seqlens, dim=0, dtype=torch.int32)\n            )\n",
           "        metadata.dsa_cu_seqlens_k[1 : 1 + seqlens_expanded_size].copy_(\n            torch.cumsum(dsa_cache_seqlens, dim=0, dtype=torch.int32)\n        )\n",
@@ -536,8 +556,24 @@
       "target": "hcu_sglang/layers/attention/glm5_next/indexer.py",
       "source": "python/sglang/srt/layers/attention/glm5_next/indexer.py",
       "source_sha256": "69011eb54e3c94272d5b9a0fa46efd82feba7157a5267ef44d4fda6f06e17871",
-      "target_sha256": "0aa26a5148f823ef4463c007a375ac94dea9140635a9ae6e12e014b0216f726b",
+      "target_sha256": "8e94d971bc63faaf5f91b3dd9e7af193bbd71360743d83f34af4a8157c06726c",
       "reverse_replacements": [
+        [
+          "from sglang.srt.utils import ceil_align, get_bool_env_var, is_cuda, is_gfx95_supported, is_hip, is_npu\ntry:\n    from sglang.srt.layers.utils import add_prefix\nexcept ImportError:\n    from sglang.srt.utils import add_prefix\n",
+          "from sglang.srt.utils import add_prefix, ceil_align, get_bool_env_var, is_cuda, is_gfx95_supported, is_hip, is_npu\n"
+        ],
+        [
+          "    try:\n        from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (\n            can_use_dsa_fused_store,\n            fused_store_index_k_cache,\n        )\n    except ImportError:\n        from sglang.kernels.ops.attention.fused_store_index_cache import (\n            can_use_dsa_fused_store,\n            fused_store_index_k_cache,\n        )\n",
+          "    from sglang.kernels.ops.attention.fused_store_index_cache import (\n        can_use_dsa_fused_store,\n        fused_store_index_k_cache,\n    )\n"
+        ],
+        [
+          "            try:\n                from sglang.kernels.ops.attention.dsa.tilelang_kernel import fp8_index\n            except ImportError as exc:\n                # Upstream removed the TileLang fp8_index in sglang v0.5.23.\n                raise ImportError(\n                    \"GLM5-Next ragged fp8 index needs the TileLang fp8_index kernel, \"\n                    \"which sglang removed in v0.5.23; this path is only supported on sglang v0.5.22.\"\n                ) from exc\n",
+          "            from sglang.kernels.ops.attention.dsa.tilelang_kernel import fp8_index\n"
+        ],
+        [
+          "            try:\n                from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant\n            except ImportError:\n                from sglang.kernels.ops.attention.dsa.tilelang_kernel import act_quant\n",
+          "            from sglang.kernels.ops.attention.dsa.tilelang_kernel import act_quant\n"
+        ],
         [
           "from hcu_sglang.layers.attention.glm5_next.utils import (\n",
           "from sglang.srt.layers.attention.glm5_next.utils import (\n",
@@ -601,8 +637,12 @@
       "target": "hcu_sglang/layers/attention/glm5_next/kpool/indexer.py",
       "source": "python/sglang/srt/layers/attention/glm5_next/kpool/indexer.py",
       "source_sha256": "11b95842a038ae37ae260566f82ef7ab7db67c87cd98d6382a96e32116b87368",
-      "target_sha256": "6532641849cc0e880a9ecb02e40ca6a2c174209c1447243247a22ac3b07cbaf6",
+      "target_sha256": "af883f3c6607bb7a8c831d87098517ba29f8a14b9a63cfab73ce50cdd9cb13a7",
       "reverse_replacements": [
+        [
+          "            try:\n                from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant\n            except ImportError:\n                from sglang.kernels.ops.attention.dsa.tilelang_kernel import act_quant\n",
+          "            from sglang.kernels.ops.attention.dsa.tilelang_kernel import act_quant\n"
+        ],
         [
           "from hcu_sglang.mem_cache.glm5_index_cache import (\n    commit_kpool_write_buffer,\n    get_kpool_write_buffer,\n)\nfrom hcu_sglang.utils.detection import is_hcu",
           "from hcu_sglang.utils.detection import is_hcu"
@@ -1009,8 +1049,12 @@
       "target": "hcu_sglang/layers/muse_spark/muse_spark_bf16_moe.py",
       "source": "python/sglang/srt/layers/muse_spark/muse_spark_bf16_moe.py",
       "source_sha256": "969a554ed923bccba7ef54f77170afda47c142836d6f7ebd84e59213a7b7697b",
-      "target_sha256": "1fd43dfe9d7b8bac72852d741e223daefb3c0be18df81d22ad1cbac9860b3e78",
+      "target_sha256": "401a073b6daa4837f4b4c82d21dd85fc4a5184e0fa94de968598023f34b16538",
       "reverse_replacements": [
+        [
+          "from sglang.srt.utils import next_power_of_2\ntry:\n    from sglang.srt.layers.utils import set_weight_attrs\nexcept ImportError:\n    from sglang.srt.utils import set_weight_attrs\n",
+          "from sglang.srt.utils.common import next_power_of_2, set_weight_attrs\n"
+        ],
         [
           "from hcu_sglang.kernels.ops.muse_spark",
           "from sglang.kernels.ops.muse_spark"
@@ -1027,8 +1071,12 @@
       "target": "hcu_sglang/layers/muse_spark/muse_spark_fp4_moe.py",
       "source": "python/sglang/srt/layers/muse_spark/muse_spark_fp4_moe.py",
       "source_sha256": "be3c325357b6eacefa212a16f98fcd64f8558743da1cd6f3fd6c0eea70163bbd",
-      "target_sha256": "d948f6b81d687fac44502ad7a78d07cf5ae5710ecbaef85e26bbaafee5dd8bf5",
+      "target_sha256": "83c1a4477e894b2182d2ab01ace619dbf8e5acb7d9948150766159361a1639ea",
       "reverse_replacements": [
+        [
+          "from sglang.srt.utils import get_device_capability, is_cuda\n",
+          "from sglang.srt.utils.common import get_device_capability, is_cuda\n"
+        ],
         [
           "from hcu_sglang.kernels.ops.muse_spark",
           "from sglang.kernels.ops.muse_spark"
@@ -1077,8 +1125,12 @@
       "target": "hcu_sglang/layers/muse_spark/muse_spark_navit.py",
       "source": "python/sglang/srt/layers/muse_spark/muse_spark_navit.py",
       "source_sha256": "30a38610c66f4cccd8dae8c6236af3037afa6fdad0b5a9fbd028b4bc2a07fc31",
-      "target_sha256": "e100903226fe82fcb99542068fd06fd6a28c7da533e8e45505fc5dee6f572ac2",
+      "target_sha256": "9c510cf08ffcb719241d3ba4abaecf12902fb8091375ae960fbe7bb113b91f14",
       "reverse_replacements": [
+        [
+          "from sglang.srt.utils import is_cpu\ntry:\n    from sglang.srt.layers.utils import add_prefix\nexcept ImportError:\n    from sglang.srt.utils import add_prefix\n",
+          "from sglang.srt.utils import add_prefix, is_cpu\n"
+        ],
         [
           "from hcu_sglang.configs_muse_spark",
           "from sglang.srt.configs.muse_spark"
@@ -1237,8 +1289,16 @@
       "target": "hcu_sglang/multimodal/processors/muse_spark_omni.py",
       "source": "python/sglang/srt/multimodal/processors/muse_spark_omni.py",
       "source_sha256": "ef2f5dfa47de7d9e8eae02c5265d2afc5ff97b2db583cc260fdd5080e83b8b63",
-      "target_sha256": "b27fcb9c8debf804b330c4b4b54527b95f537014ac4147232cdfd1c62bb54812",
+      "target_sha256": "ce441ad6c1f212ecfb91ef225a759fe6dd1cfdb3ce4eafbd11356b7d1aeb4669",
       "reverse_replacements": [
+        [
+          "from sglang.srt.managers.schedule_batch import Modality\ntry:\n    from sglang.srt.managers.req_types import (\n        MultimodalDataItem,\n        MultimodalProcessorOutput,\n    )\nexcept ImportError:\n    from sglang.srt.managers.schedule_batch import (\n        MultimodalDataItem,\n        MultimodalProcessorOutput,\n    )\n",
+          "from sglang.srt.managers.schedule_batch import (\n    Modality,\n    MultimodalDataItem,\n    MultimodalProcessorOutput,\n)\n"
+        ],
+        [
+          "try:\n    # sglang v1.0.0 moved the helpers from srt.utils.hf_transformers* to srt.hf_transformers.\n    from sglang.srt.hf_transformers.common import resolve_runai_obj_uri\nexcept ImportError:\n    from sglang.srt.utils.hf_transformers.common import resolve_runai_obj_uri\ntry:\n    from sglang.srt.utils.hf_transformers_utils import resolve_image_processor_backend\nexcept ImportError:\n    # v1.0.0 dropped this resolver (its callers read the mm config directly);\n    # keep the exact v0.5.22 semantics so the `!= \"pil\"` decision is unchanged.\n    def resolve_image_processor_backend(mm_config) -> str:\n        if getattr(mm_config, \"disable_fast_image_processor\", False):\n            return \"pil\"\n        return getattr(mm_config, \"image_processor_backend\", \"auto\")\n",
+          "from sglang.srt.utils.hf_transformers.common import resolve_runai_obj_uri\nfrom sglang.srt.utils.hf_transformers_utils import resolve_image_processor_backend\n"
+        ],
         [
           "from hcu_sglang.models.muse_spark.omni",
           "from sglang.srt.models.muse_spark_omni"

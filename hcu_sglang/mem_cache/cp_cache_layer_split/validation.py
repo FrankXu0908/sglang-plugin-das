@@ -62,9 +62,14 @@ def validate_cp_cache_layer_split(args, hf_config):
             bool(getattr(text_config, "dspark_target_layer_ids", None)),
             "requires a DSPARK model configuration",
         )
-    from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
-        is_unified_kv_triton,
-    )
+    try:
+        from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+            is_unified_kv_triton,
+        )
+    except ImportError:
+        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
+            is_unified_kv_triton,
+        )
 
     require(not is_unified_kv_triton(), "does not support unified_kv_triton")
     from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (

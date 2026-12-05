@@ -299,7 +299,7 @@ def consume_prefetched(layer, forward_batch):
     return embeddings
 
 
-def after_capture_prepare(result, runner, bs, stream_idx=None, num_tokens=None):
+def after_capture_prepare(result, runner, bs, *args, **kwargs):
     if not runner.require_mlp_tp_gather:
         return result
     fb = result[0]

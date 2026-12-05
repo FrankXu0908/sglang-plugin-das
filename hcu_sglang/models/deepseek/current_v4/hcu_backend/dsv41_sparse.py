@@ -17,7 +17,11 @@ from sglang.kernels.ops.layernorm.rmsnorm_fp32 import rmsnorm_fp32
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.utils import add_prefix, is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported
+try:
+    from sglang.srt.layers.utils import add_prefix
+except ImportError:
+    from sglang.srt.utils import add_prefix
 from hcu_sglang.utils.detection import is_hcu as is_hcu
 _is_hcu = is_hcu()
 
@@ -184,7 +188,12 @@ class DeepseekV41Compressor(nn.Module):
 def _small_weights_proj_max_m(n_heads: int, hidden_size: int) -> int:
     if not torch.cuda.is_available() or torch.version.hip is not None:
         return -1
-    from sglang.kernels.ops.gemm.small_gemm_bf16 import MAX_M, can_use_n32k5120_gemm
+    try:
+        from sglang.kernels.ops.gemm.small_gemm_bf16 import MAX_M, can_use_n32k5120_gemm
+    except ImportError:
+        # sglang v1.0.0 replaced small_gemm_bf16 with tiny_gemm (see forward_wk);
+        # its gate is not ported, so the weights_proj runs the plain linear.
+        return -1
     return MAX_M if can_use_n32k5120_gemm(n_heads, hidden_size, 1) else -1
 
 class DeepseekV41Indexer(nn.Module):
@@ -214,7 +223,13 @@ class DeepseekV41Indexer(nn.Module):
             self.k_norm = RMSNorm(self.index_head_dim, config.rms_norm_eps)
 
     def forward_wk(self, latent: torch.Tensor) -> torch.Tensor:
-        from sglang.kernels.ops.gemm.small_gemm_bf16 import can_use_n128k512_gemm, n128k512_gemm_bf16
+        try:
+            from sglang.kernels.ops.gemm.small_gemm_bf16 import can_use_n128k512_gemm, n128k512_gemm_bf16
+        except ImportError:
+            # sglang v1.0.0 replaced small_gemm_bf16 with tiny_gemm, whose own
+            # gate (_tiny_gemm_max_m) returns -1 on HIP, so upstream also runs
+            # the plain linear here; match that instead of the removed kernel.
+            return self.wk(latent)
         if can_use_n128k512_gemm(self.index_head_dim, latent.shape[-1], latent.shape[0]):
             return n128k512_gemm_bf16(latent, self.wk.weight)
         return self.wk(latent)

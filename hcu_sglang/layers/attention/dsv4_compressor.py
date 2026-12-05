@@ -39,12 +39,24 @@ def around_fused_norm_rope_inplace(
     if not is_hcu() or _use_fused_compress():
         return original(kv, weight, eps, freqs_cis, positions)
 
-    from sglang.kernels.ops.attention.deepseek_v4_rope import (
-        apply_rotary_emb_triton,
-    )
-    from sglang.kernels.ops.layernorm.rms_normalize_hip import (
-        rms_normalize_triton,
-    )
+    try:
+        from sglang.kernels.ops.attention.dsv4.rope import (
+            apply_rotary_emb_triton,
+        )
+    except ImportError:
+        from sglang.kernels.ops.attention.deepseek_v4_rope import (
+            apply_rotary_emb_triton,
+        )
+    try:
+        from sglang.kernels.ops.layernorm.rms_normalize_hip import (
+            rms_normalize_triton,
+        )
+    except ImportError as exc:
+        # Upstream dropped the HIP RMSNorm helper in sglang v0.5.23.
+        raise ImportError(
+            "DSA v4 compressor fallback needs rms_normalize_triton, which sglang "
+            "removed in v0.5.23; this path is only supported on sglang v0.5.22."
+        ) from exc
 
     kv.copy_(rms_normalize_triton(kv, eps, weight))
     freqs_real = torch.view_as_real(freqs_cis).flatten(-2)

@@ -20,6 +20,8 @@
 # https://github.com/vllm-project/vllm/blob/fb6af8bc086328ca6659e72d11ffd4309ce4de22/vllm/model_executor/models/deepseek_v2.py
 from __future__ import annotations
 
+import os
+
 from hcu_sglang.models.deepseek.deepseek_v2 import constants as C
 from sglang.srt import utils as U
 import sglang.srt.models.deepseek_v2 as N0
@@ -27,6 +29,27 @@ import sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla a
 import sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha as N2
 import sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_fused_rope_rocm as N3
 import sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_fused_rope_cpu as N4
+# sglang v1.0.0 no longer imports these into the mirrored modules above;
+# their homes exist on every supported release.
+from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+
+# sglang v0.5.23 stopped re-exporting the kv-b LoRA corrections from forward_mla
+# (upstream now calls the home module) and gave the DSA paged dequant kernel its
+# own name; v0.5.22 binds the same objects under the names used here.
+from sglang.srt.lora.deepseek_mla_correction import (
+    apply_q_correction as apply_kv_b_lora_q_correction,
+    apply_v_correction as apply_kv_b_lora_v_correction,
+)
+
+try:
+    from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
+        dequantize_k_cache_paged_dsa as dequantize_k_cache_paged,
+    )
+except ImportError:
+    from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
+        dequantize_k_cache_paged,
+    )
 
 
 def __init__(
@@ -160,7 +183,7 @@ def __init__(
         if not self.skip_topk or is_nextn:
             is_neox_style = not getattr(config, "indexer_rope_interleave", False)
             indexer_cls = (
-                N0.IndexerKPool if N0.get_dsa_index_kpool(config) > 1 else N0.Indexer
+                N0.IndexerKPool if N0.get_dsa_index_kpool(config) > 1 else Indexer
             )
             from hcu_sglang.models.deepseek.deepseek_common.model_types import is_glm5_next_hcu
 
@@ -689,7 +712,7 @@ def forward_absorb_prepare(
 
             q_nope_out = kv_b_lora_q_apply(self, q_nope, q_nope_out, _kvb_q)
         elif N1.is_kv_b_lora_active(self):
-            q_nope_out = N1.apply_kv_b_lora_q_correction(self, q_nope, q_nope_out)
+            q_nope_out = apply_kv_b_lora_q_correction(self, q_nope, q_nope_out)
 
     if kv_fusion:
         from hcu_sglang.layers.attention.current_dsa.glm53_fp8_kv_producer import fuse_kv_rope_store
@@ -1033,7 +1056,7 @@ def forward_absorb_core(
             self, attn_output, attn_bmm_output, _kvb_v
         )
     elif N1.is_kv_b_lora_active(self):
-        attn_bmm_output = N1.apply_kv_b_lora_v_correction(
+        attn_bmm_output = apply_kv_b_lora_v_correction(
             self, attn_output, attn_bmm_output
         )
     if attention_output_gate is not None:
@@ -1155,7 +1178,7 @@ def _get_mla_kv_buffer_from_fp8_for_dsa(
 
     kv_cache_fp8 = N2.get_token_to_kv_pool().get_key_buffer(self.attn_mha.layer_id)
 
-    kv_latent_bf16 = N2.dequantize_k_cache_paged(kv_cache_fp8, kv_indices)
+    kv_latent_bf16 = dequantize_k_cache_paged(kv_cache_fp8, kv_indices)
 
     kv_a = kv_latent_bf16[:, :, : self.kv_lora_rank].squeeze(1).contiguous()
     k_pe = kv_latent_bf16[:, :, self.kv_lora_rank :]
@@ -1463,7 +1486,7 @@ def forward_absorb_fused_mla_rope_prepare(
     zero_allocator: N3.BumpAllocator,
 ):
     enable_rope_fusion = (
-        N3.os.getenv("SGLANG_FUSED_MLA_ENABLE_ROPE_FUSION", "1") == "1"
+        os.getenv("SGLANG_FUSED_MLA_ENABLE_ROPE_FUSION", "1") == "1"
     )
     # NOTE: hidden_states can be a tuple for some quantization paths.
     # For shape/device/dtype, use the first tensor; still pass the original
@@ -1549,10 +1572,10 @@ def forward_absorb_fused_mla_rope_prepare(
         )
 
     # save current latent cache.
-    N3.get_token_to_kv_pool().set_kv_buffer(
+    get_token_to_kv_pool().set_kv_buffer(
         self.attn_mqa, N3.KVWriteLoc.for_batch(forward_batch), k_input, None
     )
-    key_cache_buf = N3.get_token_to_kv_pool().get_key_buffer(self.attn_mqa.layer_id)
+    key_cache_buf = get_token_to_kv_pool().get_key_buffer(self.attn_mqa.layer_id)
     val_cache_buf = key_cache_buf[..., : self.kv_lora_rank]
 
     return (
@@ -1617,7 +1640,7 @@ def forward_absorb_fused_mla_rope_core(
 
     if enable_rope_fusion:
         k_input[..., self.kv_lora_rank :] = k_pe_output
-        N3.get_token_to_kv_pool().set_kv_buffer(
+        get_token_to_kv_pool().set_kv_buffer(
             self.attn_mqa, N3.KVWriteLoc.for_batch(forward_batch), k_input, None
         )
 

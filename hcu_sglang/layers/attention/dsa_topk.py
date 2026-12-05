@@ -54,14 +54,18 @@ def around_topk_transform(
     row_starts: Optional[torch.Tensor] = None,
     batch_idx_list: Optional[List[int]] = None,
     force_unfused_topk: bool = False,
+    **kwargs,
 ) -> torch.Tensor:
     from sglang.srt.environ import envs
 
+    # An argument this wrapper does not model (sglang v1.0.0: packed_extend_topk)
+    # belongs to the original path, not to the HCU fused kernel.
     if (
         not is_hcu()
         or not backend.is_sgl_kernel()
         or not envs.SGLANG_DSA_FUSE_TOPK.get()
         or force_unfused_topk
+        or kwargs
         or _uses_v2_transform(
             backend,
             logits,
@@ -86,6 +90,7 @@ def around_topk_transform(
             row_starts,
             batch_idx_list,
             force_unfused_topk,
+            **kwargs,
         )
 
     from lightop import (

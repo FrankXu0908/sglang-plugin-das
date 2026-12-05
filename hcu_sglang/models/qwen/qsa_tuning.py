@@ -59,7 +59,7 @@ def _hip_torch_fallback(q, k, row_starts, row_ends, score_scale):
     或 torch 路径不可用），调用方应回落到 original。
     """
     try:
-        from sglang.srt.utils.common import is_hip
+        from sglang.srt.utils import is_hip
     except Exception:
         return None
     if not is_hip():

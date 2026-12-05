@@ -10,9 +10,7 @@ from sglang.srt.layers.attention.dsa import utils as U
 from hcu_sglang.utils.detection import is_hcu
 from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import effective_forward_mode
 from sglang.srt.utils.common import ceil_align
-from sglang.kernels.ops.attention.dsa.cp_split import (
-    dsa_cp_interleave_q_seqs_kernel as dsa_cp_round_robin_split_q_seqs_kernel,
-)
+from hcu_sglang.layers.attention.current_dsa.cp_interleave_compat import dsa_cp_interleave_q_seqs_into
 
 
 def should_remap_pd_dsa_seed_to_local_slots() -> bool:
@@ -212,8 +210,8 @@ def dsa_cp_round_robin_split_q_seqs(
     bs_idx = U.torch.empty(
         (len(bs_idx_cpu),), device=extend_seqs.device, dtype=U.torch.int32
     )
-    dsa_cp_round_robin_split_q_seqs_kernel[(1,)](
-        extend_seqs, ret_q_lens, bs_idx, len(extend_seqs), cp_size, cp_rank
+    dsa_cp_interleave_q_seqs_into(
+        extend_seqs, ret_q_lens, bs_idx, cp_size, cp_rank
     )
     return ret_q_lens_cpu, ret_q_lens, bs_idx_cpu, bs_idx
 

@@ -96,7 +96,10 @@ class CompressorBackendMixin:
         token_to_kv_pool = cast('DeepSeekV4TokenToKVPool', token_to_kv_pool)
         kv_score_input = compressor.compute_kv_score(x, forward_batch)
         state_pool = compressor.get_state_pool(self)
-        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import is_unified_kv_fp8, is_unified_kv_triton
+        try:
+            from sglang.srt.layers.attention.dsv4.unified_kv_gate import is_unified_kv_fp8, is_unified_kv_triton
+        except ImportError:
+            from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import is_unified_kv_fp8, is_unified_kv_triton
         if token_to_kv_pool.uniform_fp8 and (not compressor.is_in_indexer):
             from sglang.srt.layers.attention.dsv4.compressor_trtllm import forward_compress_uniform_fp8
             forward_compress_uniform_fp8(self, token_to_kv_pool=token_to_kv_pool, kv_score_input=kv_score_input, state_pool=state_pool, compressor=compressor, layer_id=layer_id)
@@ -141,8 +144,14 @@ class CompressorBackendMixin:
 
     def _forward_unified_hip(self, token_to_kv_pool: DeepSeekV4TokenToKVPool, kv_score_input: torch.Tensor, state_pool, compressor: Compressor, layer_id: int) -> None:
         """HIP-specific forward path using PyTorch/Triton fallbacks."""
-        from sglang.kernels.ops.attention.deepseek_v4_rope import fused_norm_rope_inplace_triton
-        from sglang.srt.layers.attention.nsa.nsa_indexer import rotate_activation
+        try:
+            from sglang.kernels.ops.attention.dsv4.rope import fused_norm_rope_inplace_triton
+        except ImportError:
+            from sglang.kernels.ops.attention.deepseek_v4_rope import fused_norm_rope_inplace_triton
+        try:
+            from sglang.srt.layers.attention.dsa.dsa_indexer import rotate_activation
+        except ImportError:
+            from sglang.srt.layers.attention.nsa.nsa_indexer import rotate_activation
         compress_ratio = compressor.ratio
         head_dim = compressor.head_dim
         is_indexer = compressor.is_in_indexer

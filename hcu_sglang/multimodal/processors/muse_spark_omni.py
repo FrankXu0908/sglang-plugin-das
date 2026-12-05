@@ -19,11 +19,17 @@ import torch
 from PIL import Image
 from transformers.utils.hub import cached_file
 
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalProcessorOutput,
-)
+from sglang.srt.managers.schedule_batch import Modality
+try:
+    from sglang.srt.managers.req_types import (
+        MultimodalDataItem,
+        MultimodalProcessorOutput,
+    )
+except ImportError:
+    from sglang.srt.managers.schedule_batch import (
+        MultimodalDataItem,
+        MultimodalProcessorOutput,
+    )
 from hcu_sglang.models.muse_spark.omni import MuseSparkForConditionalGeneration
 from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
 from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
@@ -36,8 +42,20 @@ from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
 from sglang.srt.runtime_context import get_mm, get_model
-from sglang.srt.utils.hf_transformers.common import resolve_runai_obj_uri
-from sglang.srt.utils.hf_transformers_utils import resolve_image_processor_backend
+try:
+    # sglang v1.0.0 moved the helpers from srt.utils.hf_transformers* to srt.hf_transformers.
+    from sglang.srt.hf_transformers.common import resolve_runai_obj_uri
+except ImportError:
+    from sglang.srt.utils.hf_transformers.common import resolve_runai_obj_uri
+try:
+    from sglang.srt.utils.hf_transformers_utils import resolve_image_processor_backend
+except ImportError:
+    # v1.0.0 dropped this resolver (its callers read the mm config directly);
+    # keep the exact v0.5.22 semantics so the `!= "pil"` decision is unchanged.
+    def resolve_image_processor_backend(mm_config) -> str:
+        if getattr(mm_config, "disable_fast_image_processor", False):
+            return "pil"
+        return getattr(mm_config, "image_processor_backend", "auto")
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)

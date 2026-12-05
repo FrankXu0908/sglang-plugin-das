@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 from sglang.srt.distributed import parallel_state as P
 from sglang.srt.utils import get_bool_env_var
 from hcu_sglang.utils.detection import is_hcu
@@ -26,7 +28,9 @@ def coordinator_init(
     use_torch_symm_mem_all_reduce: bool,
     use_hpu_communicator: bool,
     use_xpu_communicator: bool,
-    use_npu_communicator: bool,
+    # sglang < v0.5.23 passed this positionally; v0.5.23 dropped the argument
+    # together with the NPU communicator.
+    use_npu_communicator: bool = False,
     use_message_queue_broadcaster: bool = False,
     group_name: P.Optional[str] = None,
     gloo_timeout: P.timedelta = P.timedelta(seconds=120 * 60),
@@ -34,6 +38,8 @@ def coordinator_init(
     rank_offset: int = 0,
     max_world_size: P.Optional[int] = None,
     custom_all_reduce_backend: str = "auto",
+    # sglang v1.0.0: None follows use_custom_allreduce.
+    use_quick_allreduce: P.Optional[bool] = None,
 ):
     # Set group info
     group_name = group_name or "anonymous"
@@ -161,6 +167,9 @@ def coordinator_init(
     self.use_pynccl = use_pynccl
     self.use_mscclpp = use_mscclpp
     self.use_custom_allreduce = use_custom_allreduce
+    self.use_quick_allreduce = (
+        use_custom_allreduce if use_quick_allreduce is None else use_quick_allreduce
+    )
     self.custom_all_reduce_backend = custom_all_reduce_backend
     self.use_torch_symm_mem_all_reduce = use_torch_symm_mem_all_reduce
     self.use_hpu_communicator = use_hpu_communicator
@@ -285,7 +294,14 @@ def coordinator_init(
             "fabric",
             "auto",
         )
-        if P.is_hip() and use_quick_custom_allreduce and not suppress_qr:
+        # sglang v1.0.0 lets a caller opt a group out of QuickAllReduce (the DCP
+        # group reserves no QR workspace); it follows use_custom_allreduce there.
+        if (
+            P.is_hip()
+            and self.use_quick_allreduce
+            and use_quick_custom_allreduce
+            and not suppress_qr
+        ):
             try:
                 # Initialize a custom quick all-reduce implementation on the
                 # HIP stack when rocm >= gfx942. Quick reduce is designed as a
@@ -346,12 +362,16 @@ def coordinator_init(
     from sglang.srt.distributed.device_communicators.hpu_communicator import (
         HpuCommunicator,
     )
-    from sglang.srt.distributed.device_communicators.npu_communicator import (
-        NpuCommunicator,
-    )
     from sglang.srt.distributed.device_communicators.xpu_communicator import (
         XpuCommunicator,
     )
+    try:
+        from sglang.srt.distributed.device_communicators.npu_communicator import (
+            NpuCommunicator,
+        )
+    except ImportError:
+        # sglang v0.5.23 removed the NPU communicator.
+        NpuCommunicator = None
 
     self.hpu_communicator: P.Optional[HpuCommunicator] = None
     if use_hpu_communicator and self.world_size > 1:
@@ -362,7 +382,7 @@ def coordinator_init(
         self.xpu_communicator = XpuCommunicator(group=self.device_group)
 
     self.npu_communicator: P.Optional[NpuCommunicator] = None
-    if use_npu_communicator and self.world_size > 1:
+    if NpuCommunicator is not None and use_npu_communicator and self.world_size > 1:
         self.npu_communicator = NpuCommunicator(group=self.device_group)
 
     # Create message queue
@@ -409,6 +429,8 @@ def init_model_parallel_group(
     backend: str,
     use_pynccl: P.Optional[bool] = None,
     use_custom_allreduce: P.Optional[bool] = None,
+    # sglang v1.0.0 passes this by keyword for the DCP group (position as upstream).
+    use_quick_allreduce: P.Optional[bool] = None,
     use_message_queue_broadcaster: bool = False,
     group_name: P.Optional[str] = None,
     use_mscclpp: P.Optional[bool] = None,
@@ -429,6 +451,11 @@ def init_model_parallel_group(
         use_torch_symm_mem_allreduce = P._ENABLE_TORCH_SYMM_MEM_ALL_REDUCE
     if custom_all_reduce_backend is None:
         custom_all_reduce_backend = _CUSTOM_ALL_REDUCE_BACKEND
+    # Only v1.0.0's GroupCoordinator knows the argument; older trees would
+    # reject it, so keep their call shape byte-for-byte.
+    quick_allreduce_kwargs = (
+        {} if use_quick_allreduce is None else {"use_quick_allreduce": use_quick_allreduce}
+    )
     return P.GroupCoordinator(
         group_ranks=group_ranks,
         local_rank=local_rank,
@@ -450,6 +477,7 @@ def init_model_parallel_group(
         rank_offset=rank_offset,
         max_world_size=max_world_size,
         custom_all_reduce_backend=custom_all_reduce_backend,
+        **quick_allreduce_kwargs,
     )
 
 
@@ -496,11 +524,37 @@ def get_attn_dp_tp_group():
     return group
 
 
-def around_initialize_model_parallel(original, backend=None, duplicate_tp_group=False,
-        duplicate_attn_cp_group=False, enable_symm_mem=False, recovered_rank=False, rank_offset=0, max_world_size=None):
-    result = original(backend=backend, duplicate_tp_group=duplicate_tp_group,
+def _takes_keyword(function, keyword: str) -> bool:
+    """Whether the release's entry point declares ``keyword``.
+
+    A ``**kwargs`` catch-all does not count: it would swallow the flag without
+    acting on it. An entry point that cannot be introspected keeps the caller's
+    keyword: the upstream function is plain Python in every supported release,
+    and a silently dropped request would change the parallel topology.
+    """
+    try:
+        parameters = inspect.signature(function).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(parameter.name == keyword for parameter in parameters)
+
+
+def around_initialize_model_parallel(original, backend=None, enable_symm_mem=False,
+        recovered_rank=False, rank_offset=0, max_world_size=None, **kwargs):
+    # sglang v0.5.22/v0.5.23 take duplicate_tp_group (pd-mux); v1.0.0 dropped it,
+    # and no v1.0.0 caller asks for it.
+    duplicate_tp_group = kwargs.pop("duplicate_tp_group", False)
+    duplicate_attn_cp_group = kwargs.pop("duplicate_attn_cp_group", False)
+    if _takes_keyword(original, "duplicate_tp_group"):
+        kwargs["duplicate_tp_group"] = duplicate_tp_group
+    elif duplicate_tp_group:
+        raise RuntimeError(
+            "duplicate_tp_group was removed in sglang v1.0.0; pd-mux TP duplication "
+            "is only supported on sglang v0.5.22/v0.5.23."
+        )
+    result = original(backend=backend,
         enable_symm_mem=enable_symm_mem, recovered_rank=recovered_rank,
-        rank_offset=rank_offset, max_world_size=max_world_size)
+        rank_offset=rank_offset, max_world_size=max_world_size, **kwargs)
     if not is_hcu():
         return result
     parallel = P.get_parallel()

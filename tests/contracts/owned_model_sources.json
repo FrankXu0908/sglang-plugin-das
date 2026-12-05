@@ -24,7 +24,8 @@
         "from sglang.srt.layers.utils.glm5_next_cp import": "from hcu_sglang.layers.glm5_next_cp_utils import",
         "from sglang.srt.layers.communicator_glm5_next_cp import": "from hcu_sglang.layers.communicator_glm5_next_cp import",
         "from sglang.srt.layers.communicator_glm5_next_mhc import": "from hcu_sglang.layers.communicator_glm5_next_mhc import",
-        "from sglang.srt.layers.communicator_glm5_next_mhc_cp import": "from hcu_sglang.layers.communicator_glm5_next_mhc_cp import"
+        "from sglang.srt.layers.communicator_glm5_next_mhc_cp import": "from hcu_sglang.layers.communicator_glm5_next_mhc_cp import",
+        "from sglang.srt.utils.common import (\n    BumpAllocator,\n    LazyValue,\n    add_prefix,\n    log_info_on_rank0,\n    make_layers,\n    set_weight_attrs,\n)": "from sglang.srt.utils import BumpAllocator, LazyValue, log_info_on_rank0\ntry:\n    from sglang.srt.layers.utils import add_prefix, set_weight_attrs\n    from sglang.srt.layers.utils.layer_list import make_layers\nexcept ImportError:\n    from sglang.srt.utils import add_prefix, make_layers, set_weight_attrs"
       },
       "source_header_lines": [
         "# Copyright 2023-2024 SGLang Team",
@@ -41,17 +42,19 @@
         "# limitations under the License.",
         "# =============================================================================="
       ],
-      "source_declaration": "保留来源声明"
+      "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
     },
     {
       "source": "python/sglang/srt/models/glm5_next_vision.py",
       "owned": "hcu_sglang/models/glm5_next/vision.py",
       "source_sha256": "842e68f8f6df6d48dc6546ae1e9f29fa19affafcef3700082c17885e946c9d9a",
-      "replacements": {},
+      "replacements": {
+        "from sglang.srt.utils import add_prefix, is_npu": "from sglang.srt.utils import is_npu\ntry:\n    from sglang.srt.layers.utils import add_prefix\nexcept ImportError:\n    from sglang.srt.utils import add_prefix"
+      },
       "source_header_lines": [
         "# SPDX-License-Identifier: Apache-2.0"
       ],
-      "source_declaration": "保留来源声明"
+      "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
     },
     {
       "source": "python/sglang/srt/models/glm5_next_nextn.py",
@@ -75,7 +78,7 @@
         "# limitations under the License.",
         "# =============================================================================="
       ],
-      "source_declaration": "保留来源声明"
+      "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
     },
     {
       "source": "python/sglang/srt/models/glm_visual.py",
@@ -85,7 +88,7 @@
       "source_header_lines": [
         "# SPDX-License-Identifier: Apache-2.0"
       ],
-      "source_declaration": "保留来源声明"
+      "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
     },
     {
       "source": "python/sglang/srt/models/muse_spark.py",
@@ -105,10 +108,11 @@
         "from sglang.srt.layers.muse_spark.muse_spark_layers import": "from hcu_sglang.layers.muse_spark.muse_spark_layers import",
         "from sglang.srt.layers.muse_spark.muse_spark_int4_moe import": "from hcu_sglang.layers.muse_spark.muse_spark_int4_moe import",
         "from sglang.srt.layers.muse_spark.muse_spark_megamoe import": "from hcu_sglang.layers.muse_spark.muse_spark_megamoe import",
-        "from sglang.kernels.ops.muse_spark.fi_trtllm_moe_finalize_with_rmsnorm_cutedsl import": "from hcu_sglang.kernels.ops.muse_spark.fi_trtllm_moe_finalize_with_rmsnorm_cutedsl import"
+        "from sglang.kernels.ops.muse_spark.fi_trtllm_moe_finalize_with_rmsnorm_cutedsl import": "from hcu_sglang.kernels.ops.muse_spark.fi_trtllm_moe_finalize_with_rmsnorm_cutedsl import",
+        "from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend\nfrom sglang.srt.utils.common import get_device_capability, is_cuda": "from sglang.srt.utils import is_cpu, use_intel_amx_backend\ntry:\n    from sglang.srt.layers.utils import add_prefix\nexcept ImportError:\n    from sglang.srt.utils import add_prefix\nfrom sglang.srt.utils import get_device_capability, is_cuda"
       },
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "source": "python/sglang/srt/models/muse_spark_omni.py",
@@ -119,10 +123,11 @@
         "from sglang.srt.layers.muse_spark.muse_spark_audio import": "from hcu_sglang.layers.muse_spark.muse_spark_audio import",
         "from sglang.srt.layers.muse_spark.muse_spark_layers import": "from hcu_sglang.layers.muse_spark.muse_spark_layers import",
         "from sglang.srt.layers.muse_spark.muse_spark_navit import": "from hcu_sglang.layers.muse_spark.muse_spark_navit import",
-        "from sglang.srt.multimodal.processors.muse_spark_omni import": "from hcu_sglang.multimodal.processors.muse_spark_omni import"
+        "from sglang.srt.multimodal.processors.muse_spark_omni import": "from hcu_sglang.multimodal.processors.muse_spark_omni import",
+        "from sglang.srt.utils import add_prefix, is_cpu": "from sglang.srt.utils import is_cpu\ntry:\n    from sglang.srt.layers.utils import add_prefix\nexcept ImportError:\n    from sglang.srt.utils import add_prefix"
       },
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     }
   ]
 }

@@ -44,6 +44,11 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_serving, get_spec
 from sglang.srt.utils.common import ceil_align
 
+try:
+    from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+except ImportError:  # sglang v0.5.22/v0.5.23 release rows through the pools directly
+    kv_storage_of = None
+
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -134,7 +139,7 @@ def free_swa_out_of_window_slots(
         req.kv.set_evicted_seqlen(component_type, new_evicted_seqlen)
 
 
-_SWA_TAIL_TAKES_REQ: dict[type, bool] = {}
+_REPREFIX_TAIL_METHOD: dict[type, tuple[str, bool]] = {}
 
 
 def _match_prefix_params(**kwargs: Any) -> MatchPrefixParams:
@@ -151,27 +156,33 @@ def _match_prefix_params(**kwargs: Any) -> MatchPrefixParams:
 
 def _swa_reprefill_tail_tokens(tree_cache: BasePrefixCache, req: Req) -> int:
     # anchor-baseline(③同名改语义): swa_reprefill_tail_tokens — fork(0.5.22
-    #   基线): (self, req=None); official v0.5.22: (self) 无参。两树同号
-    #   0.5.22 → 签名即版本指纹,按类缓存分发(docs/governance.md §6)。
+    #   基线): (self, req=None); official v0.5.22: (self) 无参; v1.0.0 renamed it
+    #   window_reprefill_tail_tokens(self, req=None)。两树同号 0.5.22,版本号不可
+    #   判别 → 签名即版本指纹,按类缓存分发(docs/governance.md §6)。
     # Signature dispatch: the fork tree and this repo's prefix_protocol classes
     # declare swa_reprefill_tail_tokens(self, req=None); official 0.5.22 is
-    # parameterless (unified_radix_cache.py:3602). The REPLACE hook runs against
-    # both trees, so resolve per class (cached) and call accordingly — a plain
-    # (req) call crashes launch_server on the official tree with
-    # "takes 1 positional argument but 2 were given" (2026-11-05 pip-image smoke).
+    # parameterless (unified_radix_cache.py:3602); official v1.0.0 renamed the
+    # method. The REPLACE hooks run against all three trees, so resolve the
+    # method per class (cached) and call it accordingly — a plain (req) call
+    # crashes launch_server on the official tree with "takes 1 positional
+    # argument but 2 were given" (2026-11-05 pip-image smoke).
     cls = type(tree_cache)
-    takes_req = _SWA_TAIL_TAKES_REQ.get(cls)
-    if takes_req is None:
-        try:
-            takes_req = "req" in inspect.signature(
-                cls.swa_reprefill_tail_tokens
-            ).parameters
-        except (AttributeError, ValueError):  # no such method / signature fails
-            takes_req = False
-        _SWA_TAIL_TAKES_REQ[cls] = takes_req
-    if takes_req:
-        return tree_cache.swa_reprefill_tail_tokens(req)
-    return tree_cache.swa_reprefill_tail_tokens()
+    method = _REPREFIX_TAIL_METHOD.get(cls)
+    if method is None:
+        method = ("swa_reprefill_tail_tokens", False)
+        for name in ("window_reprefill_tail_tokens", "swa_reprefill_tail_tokens"):
+            fn = getattr(cls, name, None)
+            if fn is None:
+                continue
+            try:
+                method = (name, "req" in inspect.signature(fn).parameters)
+            except (TypeError, ValueError):  # signature fails
+                method = (name, False)
+            break
+        _REPREFIX_TAIL_METHOD[cls] = method
+    name, takes_req = method
+    fn = getattr(tree_cache, name)
+    return fn(req) if takes_req else fn()
 
 
 def _req_radix_key(
@@ -202,6 +213,7 @@ def match_kv_cache(
     token_ids: Optional[array] = None,
     *,
     cow_mamba: bool = False,
+    defer_cow_slot: bool = False,
     max_prefix_len: Optional[int] = None,
     return_full_match: bool = False,
 ) -> MatchResult:
@@ -213,8 +225,11 @@ def match_kv_cache(
         _match_prefix_params(
             key=_req_radix_key(tree_cache, req, token_ids, max_prefix_len),
             return_full_match=return_full_match
-            or bool(tree_cache.swa_reprefill_tail_tokens()),
+            or bool(_swa_reprefill_tail_tokens(tree_cache, req)),
+            # sglang v1.0.0 defers the mamba copy's working slot; the field
+            # filter above drops it where the release has no such field.
             cow_mamba=cow_mamba,
+            defer_cow_slot=defer_cow_slot,
             req=req,
         )
     )
@@ -228,16 +243,22 @@ def match_kv_cache(
         req.last_host_node,
         req.best_match_node,
         req.host_hit_length,
-        req.swa_host_hit_length,
         req.mamba_host_hit_length,
     ) = (
         match_result.last_device_node,
         match_result.last_host_node,
         match_result.best_match_node,
         match_result.host_hit_length,
-        match_result.swa_host_hit_length,
         match_result.mamba_host_hit_length,
     )
+    # sglang v0.5.22/v0.5.23 report one SWA host hit per request; v1.0.0 one per
+    # window. The fields the result carries tell the two apart.
+    if hasattr(match_result, "swa_host_hit_length"):
+        req.swa_host_hit_length = match_result.swa_host_hit_length
+    if hasattr(match_result, "window_host_hit_lengths"):
+        req.matched_window_host_hit_lengths = dict(
+            match_result.window_host_hit_lengths
+        )
     max_len = req._compute_max_prefix_len(len(token_ids))
     req.num_matched_prefix_tokens = min(req.prefix_len + req.host_hit_length, max_len)
     req.swa_branching_seqlen = match_result.swa_branching_seqlen
@@ -245,7 +266,10 @@ def match_kv_cache(
     if match_result.mamba_branching_seqlen is not None:
         req.mamba_branching_seqlen = match_result.mamba_branching_seqlen
     if match_result.cache_protected_len is not None:
-        req.kv.cache_protected_len = match_result.cache_protected_len
+        if hasattr(req.kv, "protect_prefix"):  # sglang v1.0.0
+            req.kv.protect_prefix(match_result.cache_protected_len)
+        else:
+            req.kv.cache_protected_len = match_result.cache_protected_len
     return match_result
 
 
@@ -263,6 +287,37 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     req.prefix_len = req.extend_end
 
 
+def _kv_storage(tree_cache: BasePrefixCache):
+    return kv_storage_of(
+        tree_cache.req_to_token_pool, tree_cache.token_to_kv_pool_allocator
+    )
+
+
+def _release_state_slot(tree_cache: BasePrefixCache, req: Req) -> None:
+    if kv_storage_of is not None:
+        _kv_storage(tree_cache).release_state_slot(req)
+    else:
+        tree_cache.req_to_token_pool.mamba_allocator.free(
+            req.kv.mamba_pool_idx.unsqueeze(-1)
+        )
+        req.kv.mamba_pool_idx = None
+
+
+def _end_network_transfer(tree_cache: BasePrefixCache, req: Req) -> None:
+    # Only sglang v1.0.0 orders rows against network transfers.
+    if kv_storage_of is not None:
+        _kv_storage(tree_cache).end_network_transfer(req)
+
+
+def _release_row(tree_cache: BasePrefixCache, req: Req) -> None:
+    # The DSV4-NPU ReqToTokenPool subclass's free() additionally releases the
+    # c4/c128 state pages; other ReqToTokenPool subclasses are a no-op here.
+    if kv_storage_of is not None:
+        _kv_storage(tree_cache).release_row(req)
+    else:
+        tree_cache.req_to_token_pool.free(req)
+
+
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
     what it can key."""
@@ -276,14 +331,13 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         )
         # TODO (csy, hanming): clean up this early allocation logic
         if req.kv.holds_mamba:
-            tree_cache.req_to_token_pool.mamba_allocator.free(
-                req.kv.mamba_pool_idx.unsqueeze(-1)
-            )
-            req.kv.mamba_pool_idx = None
+            _release_state_slot(tree_cache, req)
         return
     if tree_cache.claim_kv_row(req):
-        # A streaming session detached the kv record to keep the row.
+        # A streaming session detached the kv record to keep the row; the
+        # request's network transfers end here as they would with the row.
         assert not req.kv.holds_kv
+        _end_network_transfer(tree_cache, req)
         return
 
     owned_kv_len = req.owned_kv_len()
@@ -306,10 +360,8 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
     )
     tree_cache.on_release(req, checkpointed=checkpoint)
 
-    # The DSV4-NPU ReqToTokenPool subclass's free() additionally releases the
-    # c4/c128 state pages; other ReqToTokenPool subclasses are a no-op here.
     _release_donated_swa_slots(req, tree_cache)
-    tree_cache.req_to_token_pool.free(req)
+    _release_row(tree_cache, req)
     req.kv.mark_kv_released()
 
 
@@ -327,16 +379,15 @@ def _release_aborted_kv_cache(
     if layout is None:
         if req.kv.holds_mamba:
             run_cleanup_step(
-                req,
-                "kv.early_mamba",
-                lambda: tree_cache.req_to_token_pool.mamba_allocator.free(
-                    req.kv.mamba_pool_idx.unsqueeze(-1)
-                ),
+                req, "kv.early_mamba", lambda: _release_state_slot(tree_cache, req)
             )
-            req.kv.mamba_pool_idx = None
         return
     owned, allocated, protected = layout
     if run_cleanup_step(req, "kv.claim", lambda: tree_cache.claim_kv_row(req)):
+        if kv_storage_of is not None:
+            run_cleanup_step(
+                req, "kv.end_transfer", lambda: _end_network_transfer(tree_cache, req)
+            )
         return
     checkpoint = checkpoint and not req.skip_radix_cache_insert
     if checkpoint:
@@ -363,7 +414,7 @@ def _release_aborted_kv_cache(
         req, "kv.donated_swa", lambda: _release_donated_swa_slots(req, tree_cache)
     )
     run_cleanup_step(
-        req, "kv.request_slot", lambda: tree_cache.req_to_token_pool.free(req)
+        req, "kv.request_slot", lambda: _release_row(tree_cache, req)
     )
     req.kv.mark_kv_released()
 
@@ -398,12 +449,15 @@ RetractionBackup = _NATIVE.RetractionBackup
 kv_to_page_indices = _NATIVE.kv_to_page_indices
 kv_to_page_num = _NATIVE.kv_to_page_num
 page_align_floor = _NATIVE.page_align_floor
-coalesce_ranges = _NATIVE.coalesce_ranges
+if hasattr(_NATIVE, "coalesce_ranges"):
+    coalesce_ranges = _NATIVE.coalesce_ranges
+else:
+    from sglang.srt.mem_cache.kv.advance import coalesce_ranges
 free_kv_row_segments = _NATIVE.free_kv_row_segments
 touch_waiting_prefix = _NATIVE.touch_waiting_prefix
 evict_from_tree_cache = _NATIVE.evict_from_tree_cache
 _evict_until_allocatable = _NATIVE._evict_until_allocatable
-dsv4_needs_rebootstrap = _NATIVE.dsv4_needs_rebootstrap
+dsv4_needs_rebootstrap = getattr(_NATIVE, "dsv4_needs_rebootstrap", None)
 backup_kv_cache = _NATIVE.backup_kv_cache
 restore_kv_cache = _NATIVE.restore_kv_cache
 discard_kv_cache_backup = _NATIVE.discard_kv_cache_backup
@@ -416,7 +470,10 @@ def register_hooks():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     _NATIVE.suffix_page_indices = suffix_page_indices
-    HookRegistry.register("sglang.srt.mem_cache.common.free_swa_out_of_window_slots", free_swa_out_of_window_slots, HookType.REPLACE)
+    # sglang v1.0.0 frees the out-of-window slots through the KV storage and
+    # no longer has this function to replace.
+    if hasattr(_NATIVE, "free_swa_out_of_window_slots"):
+        HookRegistry.register("sglang.srt.mem_cache.common.free_swa_out_of_window_slots", free_swa_out_of_window_slots, HookType.REPLACE)
     HookRegistry.register("sglang.srt.mem_cache.common._req_radix_key", _req_radix_key, HookType.REPLACE)
     HookRegistry.register("sglang.srt.mem_cache.common.match_kv_cache", match_kv_cache, HookType.REPLACE)
     HookRegistry.register("sglang.srt.mem_cache.common.checkpoint_kv_cache", checkpoint_kv_cache, HookType.REPLACE)

@@ -122,13 +122,11 @@ def configure_indexer_layer_ids(kv_args, pool):
         raise ValueError("GLM indexer buffer count does not match registered layer IDs")
 
 
-def around_mamba_host_pool(original, mamba_pool, *, host_size, layout, mtp_draft_device_pools=()):
-    if is_hcu() and getattr(mamba_pool, "_hcu_glm5_cache", False) and layout == "layer_first":
-        layout = "page_first_direct"
-    return original(
-        mamba_pool, host_size=host_size, layout=layout,
-        mtp_draft_device_pools=mtp_draft_device_pools,
-    )
+def around_mamba_host_pool(original, mamba_pool, *args, **kwargs):
+    # sglang v0.5.23+ passes pool_info after the pool; it stays where it is.
+    if is_hcu() and getattr(mamba_pool, "_hcu_glm5_cache", False) and kwargs.get("layout") == "layer_first":
+        kwargs["layout"] = "page_first_direct"
+    return original(mamba_pool, *args, **kwargs)
 
 
 def draft_transfer_view(host_pool, layer_id, io_backend, is_draft):

@@ -59,3 +59,15 @@ def get_gcn_arch(device_id: int = 0) -> str:
         return getattr(props, "gcnArchName", "")
     except Exception:
         return ""
+
+
+@lru_cache(maxsize=1)
+def sglang_has_kv_storage() -> bool:
+    """Whether the SGLang release routes KV rows and state slots through KVStorage.
+
+    sglang v1.0.0 does and v0.5.22/v0.5.23 do not; the module's presence is the
+    release fingerprint (docs/governance.md §6), read without importing SGLang.
+    """
+    from importlib.util import find_spec
+
+    return find_spec("sglang.srt.mem_cache.static_kv_storage") is not None

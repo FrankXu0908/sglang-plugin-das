@@ -9,7 +9,10 @@ from sglang.srt.layers.quantization.compressed_tensors.utils import (
     find_matched_target,
     should_ignore_layer,
 )
-from sglang.srt.utils import add_prefix
+try:
+    from sglang.srt.layers.utils import add_prefix
+except ImportError:
+    from sglang.srt.utils import add_prefix
 
 from hcu_sglang.utils.detection import is_hcu
 

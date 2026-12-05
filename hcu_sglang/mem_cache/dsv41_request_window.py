@@ -159,7 +159,21 @@ def around_window_layout(
     floor=None,
     num_groups=None,
     padded_rows=None,
+    **kwargs,
 ):
+    if kwargs:
+        # sglang v1.0.0 (zero_row) pads inside window_layout itself; the
+        # wrapper's own padding below is for the releases that do not.
+        return original(
+            req,
+            pos,
+            window=window,
+            capacity=capacity,
+            floor=floor,
+            num_groups=num_groups,
+            padded_rows=padded_rows,
+            **kwargs,
+        )
     layout = original(
         req,
         pos,

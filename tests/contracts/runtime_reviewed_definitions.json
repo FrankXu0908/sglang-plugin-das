@@ -55,15 +55,15 @@
           "source": "Indexer",
           "owned": "Indexer",
           "ast_sha256": "4a9a9d46e6f434961b531676a4fa72abcd4e435181aba238aee2db9272a2d0ce",
-          "owned_ast_sha256": "56281e340c8754d509d0f601c612fc66ff2796c4c78bfca1196978e664b74708",
-          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule()"
+          "owned_ast_sha256": "197ec5b8f07b449ae871dbf3eca5cf31f979faccf7287b9d1b82ecf2fe7bd3ca",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule() sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
         },
         {
           "source": "Indexer.__init__",
           "owned": "Indexer.__init__",
           "ast_sha256": "644a9a4ee7a41b4ceb2ec2f719d390e65c0860f92571761c5408eb2e8569be3e",
-          "owned_ast_sha256": "c82938823ae1fe3e02b4142821d27d6b47bcd1a840c11141703bb135a9810edf",
-          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f)."
+          "owned_ast_sha256": "f1a299aa4a640ad032fa7f23cfc38494a684f50eebd7cc8fefdf945d066272de",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f). sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
         },
         {
           "source": "Indexer._use_hcu_bf16_index_cache",
@@ -112,7 +112,9 @@
         {
           "source": "Indexer._gfx950_fused_decode",
           "owned": "Indexer._gfx950_fused_decode",
-          "ast_sha256": "a1c17354dd17911f0ef77caeedd0e22e951a6fcded5ef5c058bc31957a61fba7"
+          "ast_sha256": "a1c17354dd17911f0ef77caeedd0e22e951a6fcded5ef5c058bc31957a61fba7",
+          "owned_ast_sha256": "60b9822f56f93aa26e2aaa48ed992c4dfc117f94fe955ff8db9edb6cea2e4ec3",
+          "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
         },
         {
           "source": "Indexer._should_skip_logits_computation",
@@ -188,8 +190,8 @@
           "source": "Indexer.forward_cuda",
           "owned": "Indexer.forward_cuda",
           "ast_sha256": "30a1353e732d9eae62a8259dbb899adb207fa714edd4cb8333a335c2190ba38a",
-          "owned_ast_sha256": "64e2e2af4994a7e7c93643b035dddb84d12da1f2b60c69219d64070b3b869c06",
-          "adaptation": "Owned definition moved on from source_head through GLM-5.3 Channel FP8 runtime (d8fe17f)."
+          "owned_ast_sha256": "1207b72beee66cedae8e42be367647a91061ee8a20c32efa77d0ba9baedf52fa",
+          "adaptation": "Owned definition moved on from source_head through GLM-5.3 Channel FP8 runtime (d8fe17f). sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
         }
       ]
     },
@@ -219,12 +221,16 @@
         {
           "source": "CompressorBackendMixin",
           "owned": "CompressorBackendMixin",
-          "ast_sha256": "62c27c495ea4d7345ce5a7474759b504f00f4c1f722452d4821879e9ffcf2a76"
+          "ast_sha256": "62c27c495ea4d7345ce5a7474759b504f00f4c1f722452d4821879e9ffcf2a76",
+          "owned_ast_sha256": "ce79c7e2fc42a5d13a89e52c2a223d11a49d4950f2303d4830df80a3c7124692",
+          "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
         },
         {
           "source": "CompressorBackendMixin.forward_compress",
           "owned": "CompressorBackendMixin.forward_compress",
-          "ast_sha256": "c7e3375b9e3908820d729c9405becc5e4d6284c8c8f0e9b48d0c2e072c44d409"
+          "ast_sha256": "c7e3375b9e3908820d729c9405becc5e4d6284c8c8f0e9b48d0c2e072c44d409",
+          "owned_ast_sha256": "e4263ffc8a2b89250ec9158d02929a4cce9e1901c265a2f3dcf7802934b760b3",
+          "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
         },
         {
           "source": "CompressorBackendMixin.forward_core_compressor",

@@ -20,6 +20,10 @@ if TYPE_CHECKING:
 
 from typing import Any, Dict, List, Optional, Union
 from sglang.srt.model_executor.runner import prefill_cuda_graph_runner as N
+# The eligibility test lives in layers.cp.bcg on every supported release
+# (v0.5.22 exposes it in the runner module as well, under the alias
+# should_enable_cp_bcg_capture; v0.5.23 and v1.0.0 dropped that alias).
+from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
 from sglang.srt.environ import envs
 from hcu_sglang.prefill_graph_policy import prefill_graph_scope
 from hcu_sglang.utils.detection import is_hcu
@@ -334,25 +338,7 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
                 }
 
         server_args = model_runner.server_args
-        self.enable_cp_bcg_capture = isinstance(
-            self.backend, N.BreakableCudaGraphBackend
-        ) and N.should_enable_cp_bcg_capture(server_args)
-        if self.enable_cp_bcg_capture:
-            if self.max_context_size is not None:
-                # TODO(SYChen123): Preserve max_seq_len_override through CP's padded
-                # metadata preparation before enabling the fixed context limit.
-                self._ignore_max_context_size("CP breakable prefill CUDA graph")
-            self.capture_num_tokens = N.filter_prefill_cp_bcg_capture_num_tokens(
-                self.capture_num_tokens, server_args
-            )
-            self.prefill_cp_bcg_input = N.PrefillCPBCGInput.create(self)
-            N.logger.info(
-                "Prefill CP breakable CUDA graph enabled: strategy=%s, cp_size=%d, "
-                "capture_num_tokens=%s",
-                N.get_parallel().cp_strategy,
-                N.get_parallel().attn_cp_size,
-                self.capture_num_tokens,
-            )
+        self._configure_cp_bcg_capture(server_args)
         if self.max_context_size is not None and not (
             model_runner.attn_backend.supports_prefill_cuda_graph_max_context_size
         ):
@@ -427,6 +413,46 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
 
         self.raw_num_tokens = 0
         self.raw_bs = 0
+
+    def _configure_cp_bcg_capture(self, server_args: Any) -> None:
+        """Mirror of upstream's CP-breakable-prefill block, per release.
+
+        v0.5.23 and v1.0.0 dropped the runner module's alias
+        ``should_enable_cp_bcg_capture``; the eligibility test itself lives in
+        ``layers.cp.bcg`` on every supported release. v1.0.0 also creates the
+        CP input first and keeps the fixed context limit when that input type
+        supports one (dsv4); v0.5.22/v0.5.23 drop the limit before the input
+        exists.
+        """
+        self.enable_cp_bcg_capture = isinstance(
+            self.backend, N.BreakableCudaGraphBackend
+        ) and supports_prefill_cp_bcg(server_args)
+        if not self.enable_cp_bcg_capture:
+            return
+        keeps_context_limit = hasattr(
+            N.PrefillCPBCGInput, "supports_max_context_size"
+        )
+        if self.max_context_size is not None and not keeps_context_limit:
+            # TODO(SYChen123): Preserve max_seq_len_override through CP's padded
+            # metadata preparation before enabling the fixed context limit.
+            self._ignore_max_context_size("CP breakable prefill CUDA graph")
+        self.capture_num_tokens = N.filter_prefill_cp_bcg_capture_num_tokens(
+            self.capture_num_tokens, server_args
+        )
+        self.prefill_cp_bcg_input = N.PrefillCPBCGInput.create(self)
+        if (
+            keeps_context_limit
+            and self.max_context_size is not None
+            and not self.prefill_cp_bcg_input.supports_max_context_size
+        ):
+            self._ignore_max_context_size("CP breakable prefill CUDA graph")
+        N.logger.info(
+            "Prefill CP breakable CUDA graph enabled: strategy=%s, cp_size=%d, "
+            "capture_num_tokens=%s",
+            N.get_parallel().cp_strategy,
+            N.get_parallel().attn_cp_size,
+            self.capture_num_tokens,
+        )
 
     @N.contextmanager
     def _prefill_forward_context(

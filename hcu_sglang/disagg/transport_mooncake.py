@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import zmq
+
 from sglang.srt.disaggregation.mooncake import conn as N
 from hcu_sglang.disagg.common_utils import TransferKVChunk, FastQueue, pack_string_list, unpack_string_list
 from hcu_sglang.disagg.protocol import StateType, TransferInfo, KVArgsRegisterInfo, resolve_state_component_dst_index
@@ -48,7 +50,6 @@ from sglang.srt.disaggregation.mooncake.conn import (
     struct,
     threading,
     time,
-    zmq,
 )
 from hcu_sglang.disagg.utils import build_transfer_entry_pairs
 _is_hcu = is_hcu()

@@ -4,10 +4,11 @@ import sglang.srt.layers.attention.deepseek_v4_backend as upstream
 globals().update({name:value for name,value in vars(upstream).items() if not name.startswith('__')})
 
 def _low_ratio_compress_fused(
-    self, layer, x, req, pos, *, draft_len=1, extend_offsets=None
+    self, layer, x, req, pos, *, draft_len=1, extend_offsets=None, projected=None
 ) -> None:
     """Decode or target-verify; an extend batch passes ``extend_offsets``, the int32
-    (first row, row count) of each request."""
+    (first row, row count) of each request. ``projected`` is the compressor's
+    projection of ``x`` when the caller already has it (sglang v0.5.23+)."""
     from sglang.kernels.ops.attention.dsv4.low_ratio_compress import (
         c1_decode_norm_rope_store,
         c2_decode_norm_rope_store,
@@ -36,7 +37,7 @@ def _low_ratio_compress_fused(
     if layer.compress_ratio == 1:
         # At ratio 1, c1_out_loc equals the int64 raw_out_loc supplied by the scheduler.
         latent = c1_decode_norm_rope_store(
-            compressor.wkv(x),
+            compressor.wkv(x) if projected is None else projected,
             compressor.norm.weight.data,
             pos,
             core.raw_out_loc,
@@ -52,7 +53,7 @@ def _low_ratio_compress_fused(
         # KVAndScore rows use | kv | score |, addressed as req * ring_size + pos % ring_size.
         state = pool.get_attention_compress_states(layer_id)
         args = (
-            compressor.project_fused(x),
+            compressor.project_fused(x) if projected is None else projected,
             state.kv_score_buffer.kv_score,
             compressor.norm.weight.data,
             pos,

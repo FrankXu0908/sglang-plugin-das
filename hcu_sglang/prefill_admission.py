@@ -16,6 +16,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 from sglang.srt.managers import schedule_policy as N
+# sglang v1.0.0's schedule_policy no longer re-exports these two
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_cache.components.base import CacheTransferPhase
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from hcu_sglang import encoder_swa_replay
 from hcu_sglang.utils.detection import is_hcu
@@ -492,9 +495,9 @@ class PrefillAdder(N.PrefillAdder):
                         # Reuse the FULL transfer spec to count only new slots.
                         full_transfer = (
                             self.tree_cache.tree_core.build_hicache_transfers(
-                                N.ComponentType.FULL,
+                                ComponentType.FULL,
                                 req.best_match_node,
-                                N.CacheTransferPhase.LOAD_BACK,
+                                CacheTransferPhase.LOAD_BACK,
                             )[0]
                         )
                         full_load_tokens = len(full_transfer.host_indices)

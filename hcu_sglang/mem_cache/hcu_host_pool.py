@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Callable, Sequence
 
 import torch
@@ -290,18 +291,29 @@ class MHATokenToKVPoolHostHCU(_host_base()):
 
 def around_get_mha_host_pool_cls(
     original: Callable[..., type],
-    device_pool: Any,
-    layout: str | None = None,
+    *args,
+    **kwargs,
 ) -> type:
+    # sglang v0.5.23+ passes the buffer info where v0.5.22 passed the device
+    # pool; it only reaches the HCU pool class, which still reads the pool.
     if not is_hcu():
-        return original(device_pool)
+        return original(*args, **kwargs)
+    # ``layout`` selects the class here; it is not an argument of the release.
+    layout = kwargs.pop("layout", None)
     if layout is None:
         from sglang.srt.runtime_context import get_memory
 
         layout = get_memory().hicache_mem_layout
     if layout == "layout_hcu":
+        first = next(iter(inspect.signature(original).parameters), None)
+        if first != "device_pool":
+            raise RuntimeError(
+                "hicache_mem_layout=layout_hcu is only supported on sglang v0.5.22; "
+                "v0.5.23+ builds the MHA host pool from a buffer_info, which the "
+                "page-major HCU host pool does not model."
+            )
         return MHATokenToKVPoolHostHCU
-    return original(device_pool)
+    return original(*args, **kwargs)
 
 
 def register_hooks() -> None:

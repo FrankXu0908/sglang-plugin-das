@@ -18,6 +18,8 @@
 # https://github.com/vllm-project/vllm/blob/fb6af8bc086328ca6659e72d11ffd4309ce4de22/vllm/model_executor/models/deepseek_v2.py
 from __future__ import annotations
 
+import inspect
+
 import sglang.srt.models.deepseek_v2 as N0
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import eager_on_graph
 from sglang.srt.utils.custom_op import register_custom_op
@@ -46,7 +48,14 @@ def _mega_moe_capture_stub(
     # live token count -- the shape this stub must match.
     return N0.torch.zeros_like(hidden_states)
 
-_bcg_forward_mega_moe = eager_on_graph(True, capture_stub=_mega_moe_capture_stub)(_mega_moe_eager_body)
+_bcg_forward_mega_moe = eager_on_graph(
+    True,
+    **{
+        # sglang v1.0.0 renamed the capture-pass callback to on_capture;
+        # both take the body's args and return the placeholder output.
+        "on_capture" if "on_capture" in inspect.signature(eager_on_graph).parameters else "capture_stub": _mega_moe_capture_stub
+    },
+)(_mega_moe_eager_body)
 
 class MergedMoEOutput(N0.MoEOutput):
     """Merged routed rows with a replicated shared output still separate."""

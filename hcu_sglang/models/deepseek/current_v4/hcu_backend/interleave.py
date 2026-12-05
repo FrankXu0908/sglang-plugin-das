@@ -192,7 +192,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
 
     def shard_per_request(self, extend_seqs_cpu: List[int], extend_seqs: Any):
         """Build device outputs in the shared kernel to keep the split graph-safe."""
-        from sglang.kernels.ops.attention.dsa.cp_split import dsa_cp_interleave_q_seqs_kernel
+        from hcu_sglang.layers.attention.current_dsa.cp_interleave_compat import dsa_cp_interleave_q_seqs_into
         cp_size = self.cp_size
         cp_rank = self.cp_rank
         extra_seq = 0
@@ -206,7 +206,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         q_lens_cpu = [q_len for q_len in q_lens_cpu if q_len > 0]
         q_lens = torch.empty((len(bs_idx_cpu),), device=extend_seqs.device, dtype=extend_seqs.dtype)
         bs_idx = torch.empty((len(bs_idx_cpu),), device=extend_seqs.device, dtype=torch.int32)
-        dsa_cp_interleave_q_seqs_kernel[1,](extend_seqs, q_lens, bs_idx, len(extend_seqs), cp_size, cp_rank)
+        dsa_cp_interleave_q_seqs_into(extend_seqs, q_lens, bs_idx, cp_size, cp_rank)
         return (q_lens_cpu, q_lens, bs_idx_cpu, bs_idx)
 
     def gather_hidden_states(self, x: Any, forward_batch, stream: Optional[Any]=None) -> Any:

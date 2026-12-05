@@ -156,9 +156,14 @@ def process_weights_after_loading_block_quant(self, layer: Module) -> None:
         self._process_mxfp8_linear_weight_scale(layer)
         return
     elif P._is_npu and P.is_npu_arch35():
-        from sglang.srt.hardware_backend.npu.quantization.w8a8_mxfp8 import (
-            process_npu_arch35_mxfp8_linear_weights,
-        )
+        try:
+            from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
+                process_npu_arch35_mxfp8_linear_weights,
+            )
+        except ImportError:
+            from sglang.srt.hardware_backend.npu.quantization.w8a8_mxfp8 import (
+                process_npu_arch35_mxfp8_linear_weights,
+            )
 
         # UE8M0 checkpoints only need re-layout; plain block-FP8 ones
         # (fp32 block scales) get requantized inside. Either way the
@@ -287,7 +292,7 @@ def process_weights_after_loading_block_quant(self, layer: Module) -> None:
 
     if (
         P.is_xpu()
-        and self.w8a8_block_fp8_linear is P.torch_w8a8_block_fp8_linear
+        and self.w8a8_block_fp8_linear is N.torch_w8a8_block_fp8_linear
         and self.weight_block_size in ([1, 128], [128, 128])
         and layer.weight_scale_inv.ndim == 2
     ):
@@ -405,9 +410,10 @@ def around_explicit_backend(original, backend):
     return _dispatch_explicit_backend(backend)
 
 
-def around_auto_backend(original):
+def around_auto_backend(original, **kwargs):
+    # sglang v1.0.0 passes act_scale_ue8m0; it only steers the NPU branch.
     if not is_hcu():
-        return original()
+        return original(**kwargs)
     return _dispatch_auto_backend()
 
 

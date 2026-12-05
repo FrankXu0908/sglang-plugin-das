@@ -89,7 +89,6 @@ from sglang.srt.models.deepseek_v4 import (
     is_dp_attention_enabled,
     is_dsa_enable_prefill_cp,
     is_in_breakable_cuda_graph,
-    is_shared_experts_fusion_disabled,
     is_wint4afp8_or_wint4a16_config,
     late_layer_dp_counts,
     log_info_on_rank0,
@@ -114,6 +113,10 @@ from sglang.srt.models.deepseek_v4 import (
     wo_a_fp8_gemm_enabled,
 )
 from sglang.srt.models.deepseek_v4 import DeepseekV4Model as NativeDeepseekV4Model, DeepseekV4ForCausalLM as NativeDeepseekV4ForCausalLM
+try:
+    from sglang.srt.layers.moe.utils import is_shared_experts_fusion_disabled
+except ImportError:
+    from sglang.srt.models.deepseek_v4 import is_shared_experts_fusion_disabled
 from hcu_sglang.models.deepseek.current_v4.attention import MQALayer
 from hcu_sglang.models.deepseek.current_v4.execution import mhc, hip as _hip, lazy_boundary as hc_boundary
 from hcu_sglang.models.deepseek.current_v4.execution.platform_stage import NonCudaDecoderMixin, forward_layer_fused_boundary
@@ -733,7 +736,10 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             self.hc_sinkhorn_iters,
             self.hc_eps,
         )
-        from sglang.kernels.ops.layernorm.mhc import hc_combine
+        try:
+            from sglang.kernels.ops.elementwise.hc_combine import hc_combine
+        except ImportError:
+            from sglang.kernels.ops.layernorm.mhc import hc_combine
 
         # y is the post-norm activation fed into the MoE. Allocate it in the
         # symmetric memory pool so the downstream all-reduce uses the low-latency
@@ -1740,7 +1746,10 @@ class DeepseekV4Model(NativeDeepseekV4Model):
 
         pre_hc_head = hidden_states.flatten(1)
         if self.hc_pre_from_prev_sublayer:
-            from sglang.kernels.ops.layernorm.mhc import hc_combine
+            try:
+                from sglang.kernels.ops.elementwise.hc_combine import hc_combine
+            except ImportError:
+                from sglang.kernels.ops.layernorm.mhc import hc_combine
 
             hidden_states = hc_combine(
                 pre_hc_head.float(), last_pre, self.hc_mult, hidden_states.dtype
@@ -1847,11 +1856,17 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
         # batched/contiguous-load rope kernels (faster on gfx95; .
         # Module-level toggles default OFF; flipped True here for DSV4
         if _is_hcu and not _is_hip:
-            from sglang.kernels.ops.attention.deepseek_v4_rope import set_batched_rope
+            try:
+                from sglang.kernels.ops.attention.dsv4.rope import set_batched_rope
+            except ImportError:
+                from sglang.kernels.ops.attention.deepseek_v4_rope import set_batched_rope
 
             set_batched_rope(True)
         if _is_hip:
-            from sglang.kernels.ops.attention.deepseek_v4_rope import set_batched_rope
+            try:
+                from sglang.kernels.ops.attention.dsv4.rope import set_batched_rope
+            except ImportError:
+                from sglang.kernels.ops.attention.deepseek_v4_rope import set_batched_rope
             from sglang.srt.layers.quantization.fp8_utils import (
                 set_force_ck_w8a8,
             )

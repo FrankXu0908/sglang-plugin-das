@@ -97,9 +97,11 @@ def around_torch_hash_ids(
     return result
 
 
-def around_gate(original_fn, x, kv, q_weight, k_weight, eps, clamp_value):
+def around_gate(original_fn, x, kv, q_weight, k_weight, eps, clamp_value, *args, **kwargs):
     from sglang.srt.layers import engram
 
+    # sglang v0.5.23+ also passes input_ids/image_token_id (the image rows keep
+    # x); the Triton gate models them, so they pass through unchanged.
     if (
         not engram._cuda_kernels(x)
         and envs.SGLANG_HCU_OPT_ENGRAM_GATE.get()
@@ -111,5 +113,5 @@ def around_gate(original_fn, x, kv, q_weight, k_weight, eps, clamp_value):
             for t in (x, kv, q_weight, k_weight)
         )
     ):
-        return engram.fused_engram_gate(x, kv, q_weight, k_weight, eps, clamp_value)
-    return original_fn(x, kv, q_weight, k_weight, eps, clamp_value)
+        return engram.fused_engram_gate(x, kv, q_weight, k_weight, eps, clamp_value, *args, **kwargs)
+    return original_fn(x, kv, q_weight, k_weight, eps, clamp_value, *args, **kwargs)

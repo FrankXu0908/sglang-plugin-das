@@ -35,7 +35,7 @@ from sglang.srt.layers.utils.common import strict_contiguous
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import get_bool_env_var, is_gfx95_supported, is_hip
 from hcu_sglang.utils.detection import is_hcu as is_hcu
-from sglang.srt.utils.common import is_gfx1250_supported
+from sglang.srt.utils import is_gfx1250_supported
 
 _is_hip = is_hip() or is_hcu()
 if _is_hip:
@@ -48,10 +48,17 @@ from sglang.kernels.ops.layernorm.mhc_boundary_hip import (
     _HC_SINKHORN_NUM_WARPS,
     _hc_mix_reduce_sinkhorn_row,
 )
-from sglang.kernels.ops.quantization.rmsnorm_fake_quant_amd_gfx95 import (
-    rmsnorm_row_chunk,
-    row_major_2d,
-)
+try:
+    from sglang.kernels.ops.layernorm.rmsnorm_fake_quant_amd_gfx95 import (
+        rmsnorm_row_chunk,
+        row_major_2d,
+    )
+except ImportError:
+    # sglang v0.5.22 kept the file under quantization/.
+    from sglang.kernels.ops.quantization.rmsnorm_fake_quant_amd_gfx95 import (
+        rmsnorm_row_chunk,
+        row_major_2d,
+    )
 logger = logging.getLogger(__name__)
 
 _AITER_MHC_RUNTIME_DISABLED = False

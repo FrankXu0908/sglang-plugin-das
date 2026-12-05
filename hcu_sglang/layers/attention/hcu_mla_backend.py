@@ -22,7 +22,10 @@ import torch
 import triton
 from sgl_kernel.flash_mla import hcu_create_flashmla_kv_indices
 
-from sglang.kernels.ops.kvcache.kv_indices import create_flashmla_kv_indices_triton
+try:
+    from sglang.kernels.ops.attention.kv_indices import create_flashmla_kv_indices_triton
+except ImportError:
+    from sglang.kernels.ops.kvcache.kv_indices import create_flashmla_kv_indices_triton
 from hcu_sglang.layers.attention.hcu_mla_utils import (
     get_hcu_mla_fp8_kv_cache_dim,
     should_pad_hcu_mla_fp8_kv_cache,

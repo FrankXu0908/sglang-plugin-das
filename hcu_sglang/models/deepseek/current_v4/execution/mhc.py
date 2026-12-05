@@ -447,7 +447,10 @@ def _combine(
     quantized: Optional[list],
 ) -> torch.Tensor:
     """The combine computed from the residual's rows."""
-    from sglang.kernels.ops.layernorm.mhc import hc_combine
+    try:
+        from sglang.kernels.ops.elementwise.hc_combine import hc_combine
+    except ImportError:
+        from sglang.kernels.ops.layernorm.mhc import hc_combine
 
     cfg, norm = hc.cfg, hc.norm
     x, apply_pre = state.residual, state.pre

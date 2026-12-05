@@ -761,8 +761,16 @@ def build_kv_layer_ids(
     draft_token_to_kv_pool,
     num_draft_entries: int,
     num_hidden_layers: int,
+    **unsupported,
 ) -> List[int]:
     """Return a global layer id for every target and draft KV entry."""
+    if unsupported:
+        # sglang v1.0.0 reads the ids off KVStorage regions.
+        raise RuntimeError(
+            "HCU P/D layer-id pairing supports sglang v0.5.22/v0.5.23 only; "
+            "sglang v1.0.0 pairs the entries through KVStorage "
+            f"(unexpected arguments: {sorted(unsupported)})"
+        )
     if not hasattr(token_to_kv_pool, "get_kv_layer_ids"):
         return []
     layer_ids = token_to_kv_pool.get_kv_layer_ids()
@@ -825,8 +833,18 @@ def append_state_component(
     conv_shard_groups: Optional[List[Optional[List[int]]]] = None,
     slice_outer_counts: Optional[List[int]] = None,
     layer_ids: Optional[List[int]] = None,
+    *unsupported,
     data_format: str = "",
+    **unsupported_keywords,
 ) -> None:
+    if unsupported or unsupported_keywords:
+        # sglang v1.0.0 tags each component with its sub-pool and wire key
+        # instead of a data format.
+        raise RuntimeError(
+            "HCU P/D state registration supports sglang v0.5.22/v0.5.23 only; "
+            "sglang v1.0.0 registers the components through KVStorage "
+            f"(unexpected arguments: {len(unsupported)} positional, {sorted(unsupported_keywords)})"
+        )
     kv_args.state_types.append(state_type)
     kv_args.state_data_ptrs.append(data_ptrs)
     kv_args.state_data_lens.append(data_lens)
@@ -1457,8 +1475,11 @@ poll_and_all_reduce_pp = _NATIVE.poll_and_all_reduce_pp
 poll_and_all_reduce_prefill_pp = _NATIVE.poll_and_all_reduce_prefill_pp
 get_dsa_seed_metadata_dim = _NATIVE.get_dsa_seed_metadata_dim
 get_qsa_pending_state_indices = _NATIVE.get_qsa_pending_state_indices
-DisaggregationMode = _NATIVE.DisaggregationMode
-unified_memory_disagg_move_gate = _NATIVE.unified_memory_disagg_move_gate
+if hasattr(_NATIVE, "DisaggregationMode"):
+    DisaggregationMode = _NATIVE.DisaggregationMode
+else:
+    from sglang.srt.disaggregation.mode import DisaggregationMode
+unified_memory_disagg_move_gate = getattr(_NATIVE, "unified_memory_disagg_move_gate", None)
 _poll_with_failure_injection = _NATIVE._poll_with_failure_injection
 _poll_with_failure_injection_pp = _NATIVE._poll_with_failure_injection_pp
 _is_fake_transfer = _NATIVE._is_fake_transfer

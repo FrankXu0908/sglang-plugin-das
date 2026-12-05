@@ -59,16 +59,23 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from sglang.srt.managers.schedule_batch import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend, get_token_to_kv_pool
-from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import hunyuan_v3 as native_hunyuan_v3
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_stream
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, make_layers
+from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip
+try:
+    from sglang.srt.layers.utils.layer_list import make_layers
+except ImportError:
+    from sglang.srt.utils import make_layers
 from sglang.srt.utils.common import LazyValue
-from sglang.srt.utils.hf_transformers_utils import get_rope_config
+try:
+    # sglang v1.0.0 moved the helpers from srt.utils.hf_transformers* to srt.hf_transformers.
+    from sglang.srt.hf_transformers.common import get_rope_config
+except ImportError:
+    from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
 from hcu_sglang.utils.detection import is_hcu as is_hcu
 

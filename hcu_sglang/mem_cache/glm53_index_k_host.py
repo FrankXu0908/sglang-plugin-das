@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import torch
 from msgspec.structs import replace
-from sglang.srt.mem_cache.pool_host.dsa import (
-    DSAIndexerHostPoolBuilder,
-    DSAIndexerPoolHost,
-)
+from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
+try:
+    from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerHostPoolBuilder
+except ImportError:
+    DSAIndexerHostPoolBuilder = object
 
 
 class _IndexKPoolByModelLayer:

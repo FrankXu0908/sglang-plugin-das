@@ -13,7 +13,10 @@ def is_v41(config):
 
 
 def validate(server_args):
-    from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import is_unified_kv_triton
+    try:
+        from sglang.srt.layers.attention.dsv4.unified_kv_gate import is_unified_kv_triton
+    except ImportError:
+        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import is_unified_kv_triton
 
     cfg = resolving_view(server_args)
     checks = (

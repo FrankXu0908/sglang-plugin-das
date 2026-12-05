@@ -137,9 +137,14 @@ def around_swa_fused_norm_rope(
             freqs_cis,
             positions,
         )
-    from sglang.kernels.ops.attention.deepseek_v4_rope import (
-        fused_norm_rope_inplace_triton,
-    )
+    try:
+        from sglang.kernels.ops.attention.dsv4.rope import (
+            fused_norm_rope_inplace_triton,
+        )
+    except ImportError:
+        from sglang.kernels.ops.attention.deepseek_v4_rope import (
+            fused_norm_rope_inplace_triton,
+        )
 
     fused_norm_rope_inplace_triton(
         kv,

@@ -420,10 +420,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             # Off rather than fatal: without the fused path both phases share a format.
             self.use_gfx950_fused_indexer = hadamard_preserved(self)
         if self.use_gfx950_fused_indexer:
-            from sglang.kernels.ops.attention.dsa.hip_gfx950 import (
-                Gfx950FusedIndexer,
-                prealloc_workspace,
-            )
+            try:
+                from sglang.srt.layers.attention.dsa.gfx950_fused_indexer import (
+                    Gfx950FusedIndexer,
+                    prealloc_workspace,
+                )
+            except ImportError:
+                from sglang.kernels.ops.attention.dsa.hip_gfx950 import (
+                    Gfx950FusedIndexer,
+                    prealloc_workspace,
+                )
 
             self._gfx950_fused = Gfx950FusedIndexer(self)
             self._derived_weight_cache_error = (
@@ -785,11 +791,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         """Per-call half of the gate plus the four launches. Returns the (rows,
         index_topk) physical-slot tensor, or None to mean this call is not served
         here -- forward_cuda then continues into the standard path unchanged."""
-        from sglang.kernels.ops.attention.dsa.hip_gfx950 import (
-            CACHE_TOK_STRIDE,
-            MAX_ROWS,
-            PAGE_SIZE,
-        )
+        try:
+            from sglang.srt.layers.attention.dsa.gfx950_fused_indexer import (
+                CACHE_TOK_STRIDE,
+                MAX_ROWS,
+                PAGE_SIZE,
+            )
+        except ImportError:
+            from sglang.kernels.ops.attention.dsa.hip_gfx950 import (
+                CACHE_TOK_STRIDE,
+                MAX_ROWS,
+                PAGE_SIZE,
+            )
         from sglang.srt.mem_cache.dsa_cache_layer_split import (
             LayerSplitDSATokenToKVPool,
         )
@@ -2678,9 +2691,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         act_quant = None
         if _is_hip and not _is_hcu and not _is_gfx1250_supported:
-            from sglang.kernels.ops.attention.dsa.tilelang_kernel import act_quant
+            try:
+                from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant
+            except ImportError:
+                from sglang.kernels.ops.attention.dsa.tilelang_kernel import act_quant
         elif not _is_npu and not _is_hcu:
-            from sglang.kernels.ops.attention.dsa.triton_kernel import act_quant
+            try:
+                from sglang.kernels.ops.quantization.act_quant_triton import act_quant
+            except ImportError:
+                from sglang.kernels.ops.attention.dsa.triton_kernel import act_quant
 
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)

@@ -1669,7 +1669,10 @@ class IndexerKPool(Indexer):
         return_indices: bool = True,
     ) -> Optional[torch.Tensor]:
         if is_hip():
-            from sglang.kernels.ops.attention.dsa.tilelang_kernel import act_quant
+            try:
+                from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant
+            except ImportError:
+                from sglang.kernels.ops.attention.dsa.tilelang_kernel import act_quant
         elif not is_npu():
             from hcu_sglang.layers.attention.glm5_next.triton_kernel import act_quant
 
