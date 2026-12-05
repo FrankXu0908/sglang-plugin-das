@@ -6149,6 +6149,39 @@ daemon 预打包权重后，在当前进程重新配置 DeepGEMM W8A8 的 decode
 - IFB 的 GSM8K 1283/1319、HumanEval 156/164，P/D 的 GSM8K 1275/1319、HumanEval 155/164。四项达到相对降幅不超过 5% 的门槛。P/D 首次在长压后复用 P 进程时发生 hipBLASLt OOM。用相同配置重启 P 后，全量精度复测零请求错误。长压后在同进程切换精度负载的 OOM 原因仍待定位。
 - 定向 CPU 合同覆盖量化路由、空页源码选择与引用生命周期。三项容器单测在隐藏 GPU 时受设备初始化限制，未进入用例。节点运行时的六处源码改动与本地提交内容通过归档哈希核对，换行按 LF 归一化。
 
+## 2026-12-04 Diffusion 在线 FP8 权重粒度与计算分发
+
+在 SGLang v0.5.22 `baa9befa38` 和 adapter `a3c8ead` 上，按配置在普通在线
+FP8 Linear 加载时量化 E4M3FN 权重。`auto` 和 `per_channel` 保存 FP32
+`[N,1]` 权重 scale，`per_tensor` 保存 FP32 标量 scale。`stock` 交给框架选择。
+加载使用 PyTorch 的归约和 dtype 转换。
+
+前向使用 `_supports_fp8(device)` 的缓存结果选择计算路径。FP8 路线按 token
+量化激活，按权重粒度和输入契约选 LightOp 或 PyTorch rowwise scaled MM。
+W8A16 路线以原 BF16/FP16 激活和反量化后的权重执行 `F.linear`。
+已选算子的错误直接传播。完整配置见 [FP8 配置](configuration.md#diffusion-在线-fp8-权重粒度)。
+
+此前的 Qwen-Image-2.1 单卡 BW1100 验证使用 eager、默认 Attention、1024×1024、
+40 steps、CFG=1、batch 1，五组相同 prompt/seed。排除预热后的平均客户端时间
+依次为 BF16 12.890 s、逐张量 FP8 9.691 s、逐通道 FP8 9.616 s、逐通道 W8A16
+13.694 s。三条量化路线相对 BF16 的平均 RGB PSNR 分别为 24.63、25.50、27.64 dB。
+模型基准中使用了独立构建的 channelwise 扩展，W8A16 由测试程序在 gfx938 上
+模拟设备能力触发。此前单层 W8A16 的 BF16/FP16 输出与显式反量化后调用
+`F.linear` 的参考逐位相同。
+
+本次候选在 BW1100 上验证了两条原生 FP8 路线共用同一份设备探针缓存，
+并用能力覆盖验证了 W8A16。使用单独重编译的 LightOp 扩展通过原生算子专项
+22 项（含 Graph replay）。插件 CPU 定向测试 32 项通过、1 项跳过、
+7 个子用例通过。整模型、其他架构和完整 LightOp wheel 尚未复验。
+
+调整默认值后，在 BW1100 上以未设置权重粒度变量的配置通过单层加载和原生
+channelwise GEMM 数值检查。CPU 定向测试 33 项通过、1 项跳过、
+12 个子用例通过。
+
+将量化方案和计算分发独立后，在 BW1100 上分别用逐通道和逐张量权重验证
+LightOp 与 PyTorch 的 FP8 数值对照。通过覆盖能力结果验证两种粒度的 W8A16，
+输出与显式反量化后调用 `F.linear` 逐位相同。CPU 定向测试 34 项通过、
+1 项跳过、11 个子用例通过。整模型尚未复验。
 ## 2026-12-05 DeepSeek V4.1 HCU P/D SBO 启动兼容
 
 - 使用 SGLang 0.5.22、Plugin `fca5b3e` 和新镜像的原装依赖复测。P、D 在请求 `--enable-single-batch-overlap` 时，宿主 `initialize_moe_config` 把 HCU 的 CUDA 兼容能力值识别为 SM90，并在加载权重前报错。

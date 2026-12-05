@@ -1,6 +1,24 @@
 """Plugin-owned process options, inherited by spawned SGLang workers."""
 import os
 
+FP8_PER_TOKEN_PER_TENSOR_IMPL_ENV = "HCU_PLUGIN_FP8_PER_TOKEN_PER_TENSOR_IMPL"
+DIFFUSION_FP8_WEIGHT_SCALE_ENV = "HCU_PLUGIN_DIFFUSION_FP8_WEIGHT_SCALE"
+
+
+def fp8_per_token_per_tensor_impl():
+    value = os.environ.get(FP8_PER_TOKEN_PER_TENSOR_IMPL_ENV, "auto").lower()
+    if value not in ("auto", "stock", "lightop"):
+        raise ValueError(f"{FP8_PER_TOKEN_PER_TENSOR_IMPL_ENV}: invalid backend {value!r}")
+    return value
+
+
+def diffusion_fp8_weight_scale():
+    value = os.environ.get(DIFFUSION_FP8_WEIGHT_SCALE_ENV, "auto").strip().lower()
+    if value not in ("auto", "per_channel", "per_tensor", "stock"):
+        raise ValueError(f"{DIFFUSION_FP8_WEIGHT_SCALE_ENV}: invalid weight scale {value!r}")
+    return "per_channel" if value == "auto" else value
+
+
 MINIMAX_OPT_ENV = "HCU_PLUGIN_MINIMAX_OPT"
 
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import importlib.util
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -13,6 +15,7 @@ except ModuleNotFoundError:
     torch = None
 
 if torch is not None:
+    from hcu_sglang.config import DIFFUSION_FP8_WEIGHT_SCALE_ENV
     from hcu_sglang.multimodal_gen.runtime.layers.quantization import fp8 as Q
 
 
@@ -52,9 +55,126 @@ class DiffusionFp8W8A16Tests(unittest.TestCase):
         self.assertEqual(output.shape, (0, 3))
         self.original.assert_not_called()
 
-    def test_gfx936_triton_dequant_matches_torch(self):
-        if not torch.cuda.is_available() or not Q._needs_w8a16(torch.device("cuda", 0)):
-            self.skipTest("requires HIP gfx936")
+    def test_explicit_channelwise_uses_w8a16_without_native_fp8(self):
+        weight = self.layer.weight
+        self.layer.weight_scale = torch.tensor([[0.125], [0.25], [0.5]])
+        self.layer._hcu_fp8_weight_scale = "per_channel"
+        x = torch.ones(2, 4, 2, dtype=torch.bfloat16).transpose(0, 1)
+        bias = torch.tensor([1, 2, 3], dtype=x.dtype)
+        output = Q.around_apply(self.original, self.method, self.layer, x, bias)
+        restored = (weight.t().float() * self.layer.weight_scale).to(x.dtype)
+        torch.testing.assert_close(output, torch.nn.functional.linear(x, restored, bias))
+        self.original.assert_not_called()
+        self.assertIs(self.layer.weight, weight)
+
+    def test_online_weight_loading_selects_granularity_from_config(self):
+        method = SimpleNamespace(
+            use_marlin=False, block_quant=False,
+            quant_config=SimpleNamespace(is_checkpoint_fp8_serialized=False),
+        )
+        for mode, expected_mode, expected_scales in (
+            ("auto", "per_channel", torch.tensor([[2.0], [4.0], [8.0]]) / 448),
+            ("per_channel", "per_channel", torch.tensor([[2.0], [4.0], [8.0]]) / 448),
+            ("per_tensor", "per_tensor", torch.tensor(8.0 / 448)),
+            ("stock", None, None),
+        ):
+            with self.subTest(mode=mode):
+                weight = torch.tensor([[1, -2], [-2, 4], [4, 8]], dtype=torch.bfloat16)
+                layer = SimpleNamespace(weight=weight)
+                self.original.reset_mock()
+                with patch.dict(os.environ, {DIFFUSION_FP8_WEIGHT_SCALE_ENV: mode}), \
+                     patch.object(Q, "_supports_fp8", side_effect=AssertionError("compute probe at load")), \
+                     patch.object(Q, "find_spec", side_effect=AssertionError("compute provider at load")):
+                    Q.around_process_weights_after_loading(self.original, method, layer)
+                self.assertEqual(getattr(layer, "_hcu_fp8_weight_scale", None), expected_mode)
+                if expected_mode is None:
+                    self.original.assert_called_once_with(method, layer)
+                else:
+                    self.original.assert_not_called()
+                    self.assertEqual(layer.weight.dtype, torch.float8_e4m3fn)
+                    self.assertEqual(layer.weight.shape, (2, 3))
+                    torch.testing.assert_close(layer.weight_scale, expected_scales)
+                    torch.testing.assert_close(layer.weight.t().float() * layer.weight_scale, weight.float())
+
+    def test_channelwise_fp8_uses_torch_when_lightop_is_unavailable(self):
+        x = torch.ones(2, 16, dtype=torch.bfloat16)
+        weight = torch.ones((32, 16), dtype=torch.float8_e4m3fn)
+        scale = torch.ones((32, 1))
+        layer = SimpleNamespace(weight=weight.t(), weight_scale=scale,
+                                _hcu_fp8_weight_scale="per_channel")
+        scaled_mm = Mock(return_value=torch.ones(2, 32, dtype=x.dtype))
+        with patch.object(Q, "_supports_fp8", return_value=True), \
+             patch.object(Q, "_lightop_channelwise_gemm", return_value=None), \
+             patch.object(torch, "_scaled_mm", scaled_mm):
+            output = Q.around_apply(self.original, self.method, layer, x)
+        self.assertIs(scaled_mm.call_args.args[1], layer.weight)
+        torch.testing.assert_close(scaled_mm.call_args.kwargs["scale_b"], scale.t())
+        self.assertEqual(output.shape, (2, 32))
+        self.original.assert_not_called()
+
+    def test_fp8_probe_runs_gemm_and_caches_per_device(self):
+        Q._supports_fp8.cache_clear()
+        self.addCleanup(Q._supports_fp8.cache_clear)
+
+        def cpu_factory(factory):
+            def create(*args, device, **kwargs):
+                return factory(*args, **kwargs)
+            return create
+
+        device_a = torch.device("cuda", 0)
+        device_b = torch.device("cuda", 1)
+        scaled_mm = Mock(side_effect=[
+            torch.full((128, 128), 16.0, dtype=torch.bfloat16),
+            RuntimeError("torch._scaled_mm is only supported on ROCm MI300+"),
+            RuntimeError("an unrelated GEMM error"),
+        ])
+        with patch.object(torch.version, "hip", "7.2"), \
+             patch.object(torch.cuda, "device", side_effect=lambda _: nullcontext()) as guard, \
+             patch.object(torch, "ones", side_effect=cpu_factory(torch.ones)), \
+             patch.object(torch, "full", side_effect=cpu_factory(torch.full)), \
+             patch.object(torch, "_scaled_mm", scaled_mm):
+            for _ in range(2):
+                self.assertTrue(Q._supports_fp8(device_a))
+                self.assertFalse(Q._supports_fp8(device_b))
+            self.assertFalse(Q._supports_fp8(torch.device("cpu")))
+            with self.assertRaisesRegex(RuntimeError, "an unrelated GEMM error"):
+                Q._supports_fp8(torch.device("cuda", 2))
+
+        self.assertEqual([call.args[0] for call in guard.call_args_list], [
+            device_a, device_b, torch.device("cuda", 2)
+        ])
+        self.assertEqual(scaled_mm.call_count, 3)
+        call = scaled_mm.call_args_list[0]
+        self.assertEqual(call.args[0].dtype, torch.float8_e4m3fn)
+        self.assertEqual(call.args[1].stride(), (1, 128))
+        self.assertEqual(call.kwargs["scale_a"].shape, (128, 1))
+        self.assertEqual(call.kwargs["scale_b"].shape, (1, 128))
+
+    def test_native_channelwise_failure_preserves_compute_route(self):
+        self.layer.weight_scale = torch.tensor([[0.125], [0.25], [0.5]])
+        self.layer._hcu_fp8_weight_scale = "per_channel"
+        x = torch.ones(1, 2, dtype=torch.bfloat16)
+        error = RuntimeError("No hipBLASLt channelwise GEMM algorithm")
+        native = Mock(side_effect=error)
+        modules = {
+            "lightop.quant.fp8": SimpleNamespace(per_token_quant_fp8=Mock(
+                return_value=(x.to(torch.float8_e4m3fn), torch.ones(1, 1))
+            )),
+        }
+        with patch.dict(sys.modules, modules), \
+             patch.object(Q, "_supports_fp8", return_value=True), \
+             patch.object(Q, "_lightop_channelwise_gemm", return_value=native), \
+             patch.object(Q, "_apply_w8a16") as w8a16:
+            with self.assertRaises(RuntimeError) as caught:
+                Q.around_apply(self.original, self.method, self.layer, x)
+        self.assertIs(caught.exception, error)
+        native.assert_called_once()
+        w8a16.assert_not_called()
+        self.original.assert_not_called()
+
+    def test_hip_triton_dequant_matches_torch(self):
+        if not torch.version.hip or not torch.cuda.is_available():
+            self.skipTest("requires a HIP device")
         from hcu_sglang.kernels.ops.quantization.fp8_dequant_triton import (
             dequantize_e4m3fn,
         )
@@ -91,27 +211,21 @@ class DiffusionFp8W8A16Tests(unittest.TestCase):
             result = Q.around_apply(self.original, self.method, self.layer, x)
         self.assertIs(result, self.original.return_value)
 
-    def test_hardware_probe_uses_input_device_and_keeps_native_fp8_devices(self):
-        Q._needs_w8a16.cache_clear()
-        with patch.object(Q.torch.version, "hip", "7.2"), patch.object(
-            Q.torch.cuda, "get_device_properties",
-            side_effect=lambda device: SimpleNamespace(gcnArchName={
-                0: "gfx938", 1: "gfx936:sramecc+:xnack-", 2: "gfx942", 3: "gfx928"
-            }[device.index]),
+    def test_w8a16_uses_fp8_capability_on_the_input_device(self):
+        supported, unsupported = torch.device("cuda", 0), torch.device("cuda", 1)
+        with patch.object(torch.version, "hip", "7.2"), patch.object(
+            Q, "_supports_fp8", side_effect=[True, False]
         ) as probe:
-            for index, expected in [(0, False), (1, True), (2, False), (3, False), (1, True)]:
-                self.assertEqual(Q._needs_w8a16(torch.device("cuda", index)), expected)
-            self.assertEqual(probe.call_count, 4)
-        Q._needs_w8a16.cache_clear()
-
-    def test_cpu_and_non_hip_do_not_probe_gpu(self):
-        Q._needs_w8a16.cache_clear()
-        with patch.object(Q.torch.version, "hip", None), patch.object(
-            Q.torch.cuda, "get_device_properties", side_effect=AssertionError("unexpected probe")
-        ):
-            self.assertFalse(Q._needs_w8a16(torch.device("cuda", 4)))
+            self.assertFalse(Q._needs_w8a16(supported))
+            self.assertTrue(Q._needs_w8a16(unsupported))
             self.assertFalse(Q._needs_w8a16(torch.device("cpu")))
-        Q._needs_w8a16.cache_clear()
+        self.assertEqual([call.args[0] for call in probe.call_args_list], [supported, unsupported])
+
+    def test_non_hip_does_not_probe_gpu(self):
+        with patch.object(torch.version, "hip", None), patch.object(
+            Q, "_supports_fp8", side_effect=AssertionError("unexpected probe")
+        ):
+            self.assertFalse(Q._needs_w8a16(torch.device("cuda", 0)))
 
     def test_unsupported_storage_dtype_shape_and_scale_keep_original(self):
         x = torch.ones(1, 2, dtype=torch.bfloat16)
@@ -145,16 +259,21 @@ class DiffusionFp8W8A16Tests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "original failure"):
             Q.around_apply(self.original, self.method, self.layer, torch.ones(1, 2))
 
-    def test_registers_only_apply_without_weight_loading_or_marlin_hooks(self):
+    def test_default_registers_weight_loading_apply_and_scaled_mm(self):
         source = Path(importlib.util.find_spec("sglang").origin).parent / "srt/plugins/hook_registry.py"
         spec = importlib.util.spec_from_file_location("fp8_test_hook_registry", source)
         hooks = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(hooks)
         registry = Mock()
-        with patch.dict(sys.modules, {"sglang.srt.plugins.hook_registry": hooks}):
+        with patch.dict(sys.modules, {"sglang.srt.plugins.hook_registry": hooks}), \
+             patch.dict(os.environ, {}, clear=True):
             Q.register_hooks(registry)
-        registry.register.assert_called_once()
-        args = registry.register.call_args.args
+        self.assertEqual([call.args[0] for call in registry.register.call_args_list], [
+            "sglang.multimodal_gen.runtime.layers.quantization.fp8.Fp8LinearMethod.apply",
+            "sglang.multimodal_gen.runtime.layers.quantization.fp8.Fp8LinearMethod.process_weights_after_loading",
+            "sglang.srt.layers.quantization.fp8_utils._apply_fallback_scaled_mm",
+        ])
+        args = registry.register.call_args_list[0].args
         self.assertEqual(args[0], "sglang.multimodal_gen.runtime.layers.quantization.fp8.Fp8LinearMethod.apply")
         self.assertIs(args[1], Q.around_apply)
         self.assertEqual(args[2].value, "around")

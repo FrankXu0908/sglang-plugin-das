@@ -51,6 +51,55 @@ set +a
 
 本仓 `hcu_sglang` 已包含来源插件的配置开关和 `hcu` 入口；具体以当前代码为准，不假定存在统一的 `HCU_DISABLE_OPS` 或额外配置服务。
 
+### Diffusion 在线 FP8 权重粒度
+
+```bash
+export HCU_PLUGIN_DIFFUSION_FP8_WEIGHT_SCALE=per_channel
+```
+
+普通在线 FP8 Linear 在加载时按配置量化 E4M3FN 权重。未设置或设为
+`auto` 时采用 `per_channel`，保存 FP32 `[N,1]` 权重 scale。
+`per_tensor` 保存一个 FP32 scale。`stock` 交给框架选择粒度。
+切换粒度需要重启并重新加载模型。
+
+前向使用按 HIP 设备缓存的 rowwise FP8 GEMM 探针。具备能力时逐 token
+量化激活，按权重粒度选 LightOp 算子，或在符合 BF16 和布局条件时采用
+PyTorch rowwise `torch._scaled_mm`。需要 W8A16 时，用已保存的 scale
+将权重反量化到激活 dtype，再执行 `F.linear`。PyTorch 的逐张量路径将
+标量 scale 广播给各输出通道。选定算子的执行错误直接传播。
+Marlin、blockwise 和已量化的 checkpoint 由各自的加载分支处理。
+
+### FP8 per-token/per-tensor GEMM 后端
+
+`HCU_PLUGIN_FP8_PER_TOKEN_PER_TENSOR_IMPL` 由 `hcu_sglang/config.py` 定义，取值为
+`auto`（默认）、`stock` 或 `lightop`。默认根据设备、输入契约和已安装 LightOp
+能力自动选择，不需要设置环境变量。FP8 fallback 模块首次导入时固定进程内取值，
+修改后需要新进程；该选项不改变 online quant 的量化粒度。
+
+```bash
+export HCU_PLUGIN_FP8_PER_TOKEN_PER_TENSOR_IMPL=stock
+```
+
+上例用于强制关闭自动选择。使用新路径需要已构建的 LightOp Python 接口 `hipblaslt_gemm_per_token_per_tensor`
+及 `lightop.op._lmslimquant_hipblaslt_gemm_per_token_per_tensor` native 绑定。
+源码位于 lightop 仓 `csrc/lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp`。
+旧安装包仅有 Python 文件或仅通过 focused benchmark 注入符号，不算模型部署完成。
+
+准入要求包括与逐通道路线共用的 HIP FP8 GEMM 能力探针、E4M3FN 输入和列主序权重、FP32 `[M,1]` 激活 scale、FP32
+scalar／`[1]` 权重 scale、BF16 输出，以及可选的连续 BF16 `[N]` bias；正数 K/N
+须能被 16 整除。入口在已经完成激活量化的 `_apply_fallback_scaled_mm`，保留
+真实行数裁剪和原输出形状恢复。输入不匹配时调用当前有效基线。
+选定 LightOp 后，算法选择和执行错误直接传播。
+使用该能力分流需要移除固定卡型限制的 LightOp 原生构建。
+
+`auto` 下未安装 LightOp 或安装包缺少新 Python／native 接口时使用当前有效基线，
+缺失能力按进程缓存。`lightop` 保留为显式诊断模式，缺少接口会报错；实际导入的
+ABI 错误和 kernel 计算错误在两种模式下均继续传播。
+
+Diffusion 注册器默认增加 fallback Hook，`stock` 下不增加。与 SRT 入口共同加载时，
+两种注册顺序都只执行一次匹配的新 GEMM。设置 `stock` 并启动新进程即可关闭；
+不会切换已有运行进程。模型级质量和性能状态见开发迁移记录。
+
 ### 当前 Qwen4 运行时配置
 
 以下字段由 `hcu_sglang/environ.py` 注册到官方 typed `Envs`，在服务启动前设置并继承给 worker；更改后重启服务。默认关闭的性能路径需按支持条件显式启用，checkpoint/INT8 PLE 支持不依赖这些性能开关。
