@@ -107,7 +107,12 @@ jobs:
     needs: [image, l0]
     runs-on: ubuntu-latest
     permissions:
+      # PR labels are removed through the issues endpoint, but GITHUB_TOKEN is
+      # only allowed to do that on a pull request with pull-requests: write
+      # (with issues: write alone the DELETE is refused: the label stays and
+      # the job goes red).
       issues: write
+      pull-requests: write
     steps:
       - name: Remove ci-hcu label
         env:
@@ -119,4 +124,5 @@ jobs:
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H 'Accept: application/vnd.github+json' \
             "https://api.github.com/repos/${REPO}/issues/${PR_NUMBER}/labels/ci-hcu")
+          echo "DELETE label 'ci-hcu' from ${REPO}#${PR_NUMBER}: HTTP ${status}"
           [[ "${status}" == 200 || "${status}" == 404 ]]
