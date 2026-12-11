@@ -8181,3 +8181,37 @@ Spectrum 为 −46.1% 至 −47.6%，该变化反映本组请求使用上游预�
 人工对比确认输入条件与主体动作一致。单次 T2VA 正式请求 VAE Decode 比
 1130 慢 2.04–2.61 秒，归因待复验。组合结果适用于本镜像的单卡服务，
 尚未覆盖多卡模型生成、完整 Graph 矩阵或更大生成规格。
+## 2026-12-11 FLUX.2 packed FP8 加载迁入 Plugin
+
+在官方 SGLang 0.5.22 的 `baa9befa38` 和 HCU adapter `9d3fcee` 上，
+Plugin 以已安装镜像的源码版本 `8aa0453` 为基线，新增
+`multimodal_gen/loader/flux2_weights.py`。量化配置解析通过
+`resolve_transformer_quant_load_spec` 的 AROUND hook 接入。原有
+`TransformerLoader.load_state_dict_model` hook 为识别到的 FLUX.2 packed
+FP8 export 传入权重转换 iterator，普通加载和已有 TP/SP streaming 的
+上下文生命周期沿用原入口。社区 SGLang 工作树相对该上游提交零差异。
+
+导出格式规则集中在 Plugin 的模型专属文件中。模型 config 提供 hidden
+size 和 MLP 宽度，checkpoint metadata 提供 FP8 格式与 activation scheme。
+QKV 拆分、scale 分发和 AdaLN 分片顺序按对应导出约定转换。已提供外部
+iterator 的调用保留其 iterator。量化 metadata 与显式量化参数冲突时，
+沿用官方 resolver 的拒绝行为。
+
+等 scale 的 FP8 权重后处理也迁入 Plugin，包装 Diffusion 模块导入的
+`requantize_with_max_scale`。各逻辑分片的 scale 相等时直接保留 FP8 字节，
+scale 不同时调用当前有效实现。注册目标同步记录在
+`tests/contracts/hcu_source_alignment_targets.json`。
+
+本次定向回归 96 passed、40 subtests passed。新增注册及缓存别名、metadata
+传递、外部 iterator 保留、scale 分派测试与 streaming loader 回归合计
+21 passed、12 subtests passed。官方完整 checkpoint 转换后的 521 个张量，
+与此前框架内转换结果的名称、shape、dtype 和全部字节一致。
+
+nmz15 的 BW1100/gfx938、PyTorch 2.13.0、HIP 7.2.26365 上，纯上游
+SGLang 加 adapter 与 Plugin 完成 FLUX.2 Klein 9B FP8 的
+1024×1024、4 步生成，JPEG 文件与迁移前字节一致。该请求关闭 FSDP。
+同配置 FLUX.2 BF16 的 JPEG 也与迁移前字节一致。四卡 Wan2.2 T2V
+使用原 streaming state-dict 路径，完成 1280×720、17 帧、8 步生成，
+FFmpeg 完整解码全部 17 帧。模型结束后仍记录了既有的 worker 强制清理
+与 semaphore 退出警告。L0、导览构建和快照检查通过。
+量化多卡与 FSDP 的完整模型加载仍待单独验证。

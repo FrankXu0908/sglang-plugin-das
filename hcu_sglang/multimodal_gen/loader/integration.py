@@ -25,13 +25,17 @@ def around_transformer_state_dict_model(original_fn, *args, **kwargs):
         _is_bitsandbytes_quant_config,
     )
 
-    arguments = signature(original_fn).bind(*args, **kwargs).arguments
+    from hcu_sglang.multimodal_gen.loader.flux2_weights import prepare_transformer_load
+
+    bound = signature(original_fn).bind(*args, **kwargs)
+    arguments = bound.arguments
+    prepare_transformer_load(arguments)
     enabled = _should_use_streaming_state_dict_load(arguments["server_args"])
     if _is_bitsandbytes_quant_config(arguments["init_params"].get("quant_config")):
         enabled = False
     token = _streaming_model_class.set(arguments["model_cls"] if enabled else None)
     try:
-        return original_fn(*args, **kwargs)
+        return original_fn(*bound.args, **bound.kwargs)
     finally:
         _streaming_model_class.reset(token)
 
