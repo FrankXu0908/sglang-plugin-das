@@ -8137,3 +8137,11 @@ NMZ2 沿用原 `p.sh` 和 `common.sh` 重启，Decode 和 Router 继续运行。
 首次捕获和首次遇到新合批行数时，用同一输入在所有 rank 对比 Graph 与 eager。任一 rank 不一致时，当前执行返回 eager 输出，后续跳过该合批形状。单请求和其他已通过对拍的形状可继续回放。尾块预留额外占用约 138 MiB/rank，不含 Graph 捕获池。
 
 本地以 CPU 替身执行两项回归，验证合批入口、尾块边界、补齐和计数更新、形状级回退，以及单请求和 gfx938 路由。两项均在修改前复现缺失行为，修改后通过。L0 和 diff 检查通过。Windows 全量测试受 Torch 缺失和沙箱权限等问题影响，未全部通过。gfx936 实机捕获与回放、整模精度和吞吐仍待验证。
+
+### 2026-12-11 对齐 HCU DSA `page_size` 与 `index_kpool` 覆盖规则
+
+`hcu_sglang/server_args_hooks.py` 中的 `after_deepseek_family_overrides` 原先仅对命中 `uses_glm5_flash_fp8_kpool` 或 `uses_glm5_flash_int4_kpool` 的窄白名单设置 `page_size=256`，其余 DSA 配置统一设为 `64`。未命中白名单的 `index_kpool > 1` 场景（如非 `gfx936` INT4、BF16/非 FP8 KV 或开启 `attn_cp_size > 1` 等）会拿到 `page_size=64`，并在 `current_dsa/backend.py` 中因 `physical_page_size = model_runner.page_size // dsa_index_kpool = 16 != 64` 触发断言失败。
+
+本次将 `after_deepseek_family_overrides` 改为与 SGLang v0.5.22 上游一致的 `64 * get_dsa_index_kpool(text_config)`（同时支持嵌套 `text_config` 与平铺 `hf_config`），并回退原 PR 在 `current_dsa/backend.py`、`current_dsa/dsa_backend_mtp_precompute.py` 与 `current_dsa/dsa_metadata_manager.py` 中拆分 `pooled_page_size` 的错误改动，保持 `physical_page_size = 64` 语义。`kpool=1` 与非 DSA 模型保持原有逻辑不变。
+
+在隔离检出目录使用 Python 3.12.16（`glm53-ci-venv-20261112`）验证：更新后的 `tests/test_glm5next_int4_page_policy.py` 5 项 CPU 桩测试全部通过（覆盖 `kpool=4` 跨量化/架构/非 GLM DSA、`text_config` 嵌套、`kpool=1` 与非 HCU/非 DSA 边界），`tests/test_glm5next_int4_kpool_routing.py` 与 `tests/test_glm5next_weight_selection.py` 共 13 项通过，`ci/l0_gate.py` 通过（1,086 份 Python 文件、8 项 Skill、0 错误），`py_compile` 与 `git diff --check` 通过。本机无 HCU GPU 与完整 SGLang 运行环境，未覆盖白名单外 `kpool=4` 组合的实机启动与端到端推理验证。
