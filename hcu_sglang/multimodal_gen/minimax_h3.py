@@ -2,43 +2,27 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any, Callable
 
-from hcu_sglang.utils.detection import is_hcu
+import torch
 
-logger = logging.getLogger(__name__)
-
-
-def after_adjust_attention_backend(result: Any, server_args: Any) -> Any:
-    if not is_hcu() or server_args.attention_backend != "fa":
-        return result
-
-    from sglang.multimodal_gen.runtime.server_args.server_args import Backend
-
-    if (
-        server_args.backend == Backend.DIFFUSERS
-        or type(server_args.pipeline_config).__name__ != "MiniMaxH3PipelineConfig"
-    ):
-        return result
-
-    defaults = {"text_encoder": "torch_sdpa", "transformer": "fa"}
-    for component, backend in defaults.items():
-        if component not in server_args.component_attention_backends:
-            server_args.component_attention_backends[component] = backend
-            logger.info(
-                "Automatically set MiniMax-H3 HCU %s attention backend to %s",
-                component,
-                backend,
-            )
-    return result
-
+from hcu_sglang.utils.detection import get_gcn_arch, is_hcu
 
 def around_apply_qk_norm(
     original: Callable[..., Any], q, k, q_norm, k_norm, head_dim: int
 ):
     if not is_hcu():
         return original(q, k, q_norm, k_norm, head_dim)
+    if (
+        q.is_cuda
+        and q.dtype == k.dtype == torch.bfloat16
+        and not torch.compiler.is_compiling()
+        and get_gcn_arch(q.device.index).partition(":")[0] == "gfx936"
+    ):
+        from sglang.kernels.ops.layernorm.norm import can_use_fused_inplace_qknorm
+
+        if can_use_fused_inplace_qknorm(head_dim, q.dtype):
+            return original(q, k, q_norm, k_norm, head_dim)
     return q_norm(q), k_norm(k)
 
 
@@ -48,21 +32,10 @@ def after_post_load_weights(result: Any, model: Any) -> Any:
     return result
 
 
-def around_apply_rope_qk(original, q, k, cos_sin_cache, positions):
-    if not is_hcu() or not q.is_cuda:
-        return original(q, k, cos_sin_cache, positions)
-    import torch
-    rotary = getattr(torch.ops.sgl_kernel, "minimax_h3_rotary_embedding", None)
-    if rotary is None:
-        try:
-            from sgl_kernel import minimax_h3_rotary_embedding as rotary
-        except ImportError as exc:
-            raise RuntimeError(
-                "MiniMax-H3 on HCU requires a sgl_kernel build with its dedicated RoPE operator"
-            ) from exc
-    rotary(positions, q.view(q.shape[0], -1), k.view(k.shape[0], -1),
-           q.shape[-1], cos_sin_cache, True)
-    return q, k
+def after_video_request_extra_fields(
+    fields: frozenset[str], _cls: type
+) -> frozenset[str]:
+    return fields | {"enable_spectrum", "spectrum_params"}
 
 
 def around_denoising_full_loop(original, stage, batch, server_args):
@@ -87,6 +60,11 @@ def around_denoising_full_loop(original, stage, batch, server_args):
 
 
 def register_hooks(registry=None) -> None:
+    from hcu_sglang.multimodal_gen import minimax_h3_quant_loader, minimax_h3_modulation
+
+    minimax_h3_quant_loader.register_hooks(registry)
+    minimax_h3_modulation.register_hooks(registry)
+
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     if registry is not None:
@@ -94,6 +72,12 @@ def register_hooks(registry=None) -> None:
 
     from hcu_sglang.multimodal_gen import minimax_h3_vae
 
+    HookRegistry.register(
+        "sglang.multimodal_gen.configs.sample.minimax_h3."
+        "MiniMaxH3SamplingParams.video_request_extra_fields",
+        after_video_request_extra_fields,
+        HookType.AFTER,
+    )
     HookRegistry.register(
         "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages."
         "minimax_h3.stages.denoising.MiniMaxH3DenoisingStage._run_full_loop",
@@ -111,17 +95,6 @@ def register_hooks(registry=None) -> None:
         "AutoencoderKL.setup_forward",
         minimax_h3_vae.around_setup_forward,
         HookType.AROUND,
-    )
-    HookRegistry.register(
-        "sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_rope_qk",
-        around_apply_rope_qk,
-        HookType.AROUND,
-    )
-    HookRegistry.register(
-        "sglang.multimodal_gen.runtime.server_args.server_args."
-        "ServerArgs._adjust_attention_backend",
-        after_adjust_attention_backend,
-        HookType.AFTER,
     )
     HookRegistry.register(
         "sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm",

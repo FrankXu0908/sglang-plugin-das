@@ -63,6 +63,18 @@
   [docs/extraction-map.md](docs/extraction-map.md) 与
   [docs/sglang-das-migration-plan.md](docs/sglang-das-migration-plan.md)。
 
+### MiniMax-H3 INT8 gfx936 optimizations
+
+The plugin backport carries the Apache-2.0 paths adapted by Plugin main PR #146
+from `sglang-das`. The pinned source commits and local paths are:
+
+| Change | sglang-das source | Local path under `hcu_sglang/multimodal_gen/` |
+| --- | --- | --- |
+| Ordered Lightop GEMM and whole-projection output | `487bb529e40802059ff4fd1167b353fd2a6dcf51`, `e515d2c31293a1d8ee3b0b0f2876eed54beeafd6` | `minimax_h3_lightop_gemm.py`, `minimax_h3_quant.py` |
+| AdaLN with fc1 and dense QKV quantization | `f3c40c6e197213f2e0d28e3ba6ebfdf56ace4199` | `minimax_h3_modulation.py`, `minimax_h3_quant.py` |
+| BF16-rounded SwiGLU with fc2 quantization | `4d54971360babcec8c11c9769358c4e686a2a795` | `minimax_h3_swiglu_quant.py` |
+| Four-head QK Norm and partial RoPE | `52843d658fab3475280a33ce0b8f93789509456c` | `minimax_h3_dit_qknorm_rope.py`, `qknorm_rope.py` |
+
 ## 4. 登记规则速记
 
 - 外部开源：保留原声明 + 本表登记，不加 HYGON 头。

@@ -15,9 +15,25 @@ def _register(registry=None):
 
 
 def register():
+    from sglang.multimodal_gen.runtime.platforms import current_platform
     from sglang.multimodal_gen.runtime.platforms.plugins import HookRegistry
 
-    _register(HookRegistry)
+    rocm_targets = {
+        "sglang.multimodal_gen.runtime.platforms.rocm.RocmPlatform.get_attn_backend_cls_str",
+        "sglang.multimodal_gen.runtime.layers.attention.backends.aiter.AITerImpl.forward_varlen",
+    }
+
+    class DiffusionRegistry:
+        @staticmethod
+        def register(target, hook, hook_type):
+            if target in rocm_targets and not current_platform.is_rocm():
+                return
+            existing = HookRegistry._hooks.get(target, ())
+            if any(item[0] == hook_type and item[1] is hook for item in existing):
+                return
+            HookRegistry.register(target, hook, hook_type)
+
+    _register(DiffusionRegistry)
 
 
 def register_legacy():

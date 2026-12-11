@@ -8145,3 +8145,39 @@ NMZ2 沿用原 `p.sh` 和 `common.sh` 重启，Decode 和 Router 继续运行。
 本次将 `after_deepseek_family_overrides` 改为与 SGLang v0.5.22 上游一致的 `64 * get_dsa_index_kpool(text_config)`（同时支持嵌套 `text_config` 与平铺 `hf_config`），并回退原 PR 在 `current_dsa/backend.py`、`current_dsa/dsa_backend_mtp_precompute.py` 与 `current_dsa/dsa_metadata_manager.py` 中拆分 `pooled_page_size` 的错误改动，保持 `physical_page_size = 64` 语义。`kpool=1` 与非 DSA 模型保持原有逻辑不变。
 
 在隔离检出目录使用 Python 3.12.16（`glm53-ci-venv-20261112`）验证：更新后的 `tests/test_glm5next_int4_page_policy.py` 5 项 CPU 桩测试全部通过（覆盖 `kpool=4` 跨量化/架构/非 GLM DSA、`text_config` 嵌套、`kpool=1` 与非 HCU/非 DSA 边界），`tests/test_glm5next_int4_kpool_routing.py` 与 `tests/test_glm5next_weight_selection.py` 共 13 项通过，`ci/l0_gate.py` 通过（1,086 份 Python 文件、8 项 Skill、0 错误），`py_compile` 与 `git diff --check` 通过。本机无 HCU GPU 与完整 SGLang 运行环境，未覆盖白名单外 `kpool=4` 组合的实机启动与端到端推理验证。
+## SGLang 0.5.22 MiniMax-H3 gfx936 回移
+
+SGLang 负责全局、组件和角色的 attention 后端选择。Adapter 按请求保留 FA 或 FA2 标识。单独 RoPE 使用 SGLang 通用路径，DiT QK Norm + RoPE、Q/K RMSNorm 和 AdaLN 按上游融合条件运行。
+
+MiniMax-H3 INT8 的额外优化通过下列环境变量选择，默认关闭。
+
+| 环境变量 | 改动 |
+| --- | --- |
+| `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_LIGHTOP_GEMM` | 选择 Lightop INT8 GEMM |
+| `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_LIGHTOP_GEMM_WHOLE` | 为符合条件的投影返回整块输出 |
+| `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_AFFINE_QUANT_FUSION` | 融合 AdaLN 与符合条件的 fc1 或 dense QKV 量化 |
+| `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_SWIGLU_QUANT_FUSION` | 融合 SwiGLU 与 fc2 INT8 量化 |
+| `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_DIT_QKNORM_ROPE_4HEADS` | 选择 gfx936 DiT 四头 QK Norm + RoPE 路径 |
+
+视频请求可传递 `enable_spectrum` 和 `spectrum_params`。采样参数继续使用 SGLang 的默认值。
+
+### 2026-12-11 组合验证
+
+SGLang 源码基线为 `baa9befa381511cd4d56f83980951e5a45fffc6d`。测试镜像
+`local/minimax-h3-int8-sglang0522:gfx936-backport`（`sha256:1dcf1c570f70040e51258fe2a333d9efb0cbf8857eb568624116b84acdd64975`）
+使用 DTK 26.10、gfx936、Adapter 运行时 `aedb509` 和 Plugin 运行时
+`09a511c`。Plugin 负责 INT8 模型路径和 Spectrum 请求扩展，Adapter
+负责已有 SGLang 后端与算子在 HCU 上的适配。关闭可选融合时回到当前
+SGLang/Adapter 路径。省略 Spectrum 字段时保持上游默认。
+
+安装态检查通过真实 diffusion registry 注册与参数透传。专项基本测试 17 项通过，
+4 项 gfx936 eager 算子测试通过，覆盖 Lightop、AdaLN 和 SwiGLU。标准
+T2VA、FL2VA、REF2VA 在 normal / compressed 权重上各做 11 步预热和
+49 步正式生成。Spectrum 关闭和开启各六用例，共 12 个输出通过音视频解码。
+关闭时，服务端 E2E 相对 1130 为 −0.34% 至 +0.55%。开启时，相对同版本关闭
+Spectrum 为 −46.1% 至 −47.6%，该变化反映本组请求使用上游预测路径。
+
+成片的 T2VA 与对应基线逐像素一致。FL2VA、REF2VA 的条件生成存在像素和音频差异，
+人工对比确认输入条件与主体动作一致。单次 T2VA 正式请求 VAE Decode 比
+1130 慢 2.04–2.61 秒，归因待复验。组合结果适用于本镜像的单卡服务，
+尚未覆盖多卡模型生成、完整 Graph 矩阵或更大生成规格。
