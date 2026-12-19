@@ -20,6 +20,12 @@ FP8_PER_TOKEN_QUANT_ROUTE = (
     'sglang.srt.layers.quantization.fp8_utils._apply_fallback_scaled_mm'
 )
 UNCONDITIONAL_TARGETS = {
+    'diffusers.models.resnet.ResnetBlock2D.forward',
+    'sglang.multimodal_gen.runtime.layers.quantization.fp8.requantize_with_max_scale',
+    'sglang.multimodal_gen.runtime.models.dits.flux_2._defer_gated_residual',
+    'sglang.multimodal_gen.runtime.models.dits.flux_2._flux2_gated_resnorm',
+    'sglang.multimodal_gen.runtime.models.dits.flux_2._flux2_norm_modulate',
+    'sglang.multimodal_gen.runtime.models.dits.flux_2._flux2_single_qk_rope',
     'sglang.kernels.ops.diffusion.rope.qknorm_rope_jit.can_use_fused_inplace_qknorm_rope',
     'sglang.kernels.ops.diffusion.rope.qknorm_rope_jit.fused_inplace_qknorm_rope',
     'sglang.multimodal_gen.configs.pipeline_configs.ltx_2.LTX2PipelineConfig.supports_dynamic_batching',
@@ -129,7 +135,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         with fp8_routes():  # the unconditional inventory; the routes have their own test below
             multimodal_gen.register()
         self.assertEqual(self.srt_calls, [])
-        self.assertEqual(len(self.diffusion_calls), 54)
+        self.assertEqual(len(self.diffusion_calls), 60)
         targets = {call[0] for call in self.diffusion_calls}
         self.assertEqual(targets, UNCONDITIONAL_TARGETS)
         self.assertTrue(all(callable(call[1]) for call in self.diffusion_calls))
@@ -266,7 +272,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.forward',
             targets,
         )
-        self.assertEqual(len(targets), 52)
+        self.assertEqual(len(targets), 58)
         self.assertEqual(self.srt_calls, [])
 
     def test_registry_reset_allows_registration_again(self):
@@ -275,7 +281,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             self.diffusion.HookRegistry._hooks.clear()
             self.diffusion_calls.clear()
             multimodal_gen.register()
-        self.assertEqual(len(self.diffusion_calls), 54)
+        self.assertEqual(len(self.diffusion_calls), 60)
 
     def test_foreign_hooks_on_the_same_target_are_preserved(self):
         target = 'sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm'
