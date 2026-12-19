@@ -150,6 +150,34 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             self.diffusion_calls,
         )
 
+    def test_flux2_fp8_fa_opt_in(self):
+        with fp8_routes(), patch.dict("os.environ", SGLANG_HCU_FLUX2_FP8_FA="1"):
+            multimodal_gen.register()
+            multimodal_gen.register()
+        prefix = "sglang.multimodal_gen.runtime.models.dits.flux_2."
+        extra = {prefix + name + ".forward" for name in (
+            "Flux2Attention", "Flux2ParallelSelfAttention"
+        )}
+        self.assertEqual({c[0] for c in self.diffusion_calls}, UNCONDITIONAL_TARGETS | extra)
+        self.assertEqual(len(self.diffusion_calls), len(UNCONDITIONAL_TARGETS) + 2)
+        for target, hook, _ in self.diffusion_calls:
+            if target in extra:
+                mask = object()
+                kw = {"attn_mask": mask} if "Parallel" not in target else {"attention_mask": mask}
+                self.assertIn(mask, hook(lambda *args: args, None, None, **kw))
+
+    def test_flux2_fp8_fa_keeps_unsupported_inputs_on_original_path(self):
+        import torch
+        from hcu_sglang.multimodal_gen.flux2_fp8_fa import around_double, around_single
+
+        x = torch.empty(1, 4608, 4096, dtype=torch.bfloat16, device="meta")
+        freqs = torch.empty(4608, 64, dtype=torch.complex64, device="meta")
+        original = lambda module, states, *args, **kwargs: states
+        self.assertIs(around_single(original, None, x, complex_freqs=freqs), x)
+        short = x[:, :1024]
+        self.assertIs(around_single(original, None, short, complex_freqs=freqs), short)
+        self.assertIs(around_double(original, None, short, x[:, :512], complex_freqs=freqs), short)
+
     def test_fp8_routes_join_the_owned_registry_unless_stock(self):
         for weight_scale, per_token, routes in (
             ('per_channel', 'auto', {FP8_WEIGHT_SCALE_ROUTE, FP8_PER_TOKEN_QUANT_ROUTE}),

@@ -203,3 +203,7 @@ def deepep_disable_recv_hook():
     if raw not in {"0", "1", "false", "true", "no", "yes", "off", "on"}:
         raise ValueError(f"{DEEPEP_DISABLE_RECV_HOOK_ENV}: invalid boolean {raw!r}")
     return raw in {"1", "true", "yes", "on"}
+
+
+def flux2_fp8_fa_enabled():
+    return os.environ.get("SGLANG_HCU_FLUX2_FP8_FA") == "1"

@@ -255,3 +255,11 @@ def register_hooks(registry):
         ("_flux2_single_qk_rope", around_single_qk_rope),
     ):
         registry.register(f"{model}.{target}", hook, HookType.AROUND)
+
+    from hcu_sglang.config import flux2_fp8_fa_enabled
+
+    if flux2_fp8_fa_enabled():
+        from .flux2_fp8_fa import around_double, around_single
+
+        registry.register(f"{model}.Flux2Attention.forward", around_double, HookType.AROUND)
+        registry.register(f"{model}.Flux2ParallelSelfAttention.forward", around_single, HookType.AROUND)
