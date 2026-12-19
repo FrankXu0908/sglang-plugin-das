@@ -113,6 +113,8 @@
     "sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader.inspect_minimax_h3_safetensors",
     "sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader.resolve_transformer_quant_load_spec",
     "sglang.multimodal_gen.runtime.loader.fsdp_load.load_model_from_full_model_state_dict",
+    "sglang.multimodal_gen.runtime.models.dits.flux_2.Flux2Attention.forward",
+    "sglang.multimodal_gen.runtime.models.dits.flux_2.Flux2ParallelSelfAttention.forward",
     "sglang.multimodal_gen.runtime.models.dits.flux_2._defer_gated_residual",
     "sglang.multimodal_gen.runtime.models.dits.flux_2._flux2_gated_resnorm",
     "sglang.multimodal_gen.runtime.models.dits.flux_2._flux2_norm_modulate",

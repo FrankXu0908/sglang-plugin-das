@@ -113,3 +113,65 @@ def qk_rmsnorm_hcu(query, key, query_weight, key_weight, eps):
             num_warps=4, enable_fp_fusion=False,
         )
     return query_out, key_out
+
+
+@triton.jit
+def _double_mean_128(x, block: tl.constexpr):
+    even, odd = tl.split(tl.reshape(x * x, (block, 32, 2, 2)))
+    first, third = tl.split(even)
+    second, fourth = tl.split(odd)
+    sums = ((first + second) + third) + fourth
+    for j in tl.static_range(4):
+        lo, hi = tl.split(tl.permute(tl.reshape(sums, (block, 2, 16 >> j)), (0, 2, 1)))
+        sums = lo + hi
+    lo, hi = tl.split(sums)
+    return (lo + hi) * (1.0 / 128)
+
+
+@triton.jit
+def _prepare_fp8_qkv(
+    Q, K, V, QW, KW, F, Y, stride: tl.constexpr, freq_stride: tl.constexpr,
+    base: tl.constexpr, single: tl.constexpr, block: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    part = tl.program_id(1)
+    row = pid * block + tl.arange(0, block)
+    col = tl.arange(0, 128)
+    ix = ((row // 32) * stride + (row % 32) * 128)[:, None] + col[None, :]
+    dest = Y + part * 4608 * 4096 + (row + base * 32)[:, None] * 128 + col[None, :]
+    if part == 2:
+        v = tl.load(V + ix).to(tl.float32)
+        tl.store(dest, v.to(tl.float8e4nv).to(tl.uint8, bitcast=True))
+    else:
+        if part == 0:
+            ptr, w = Q, QW
+        else:
+            ptr, w = K, KW
+        x = tl.load(ptr + ix).to(tl.float32)
+        weight = tl.load(w + col).to(tl.float32)
+        if single:
+            mean = _qk_mean_128(x, block)
+            inv = tl.rsqrt((mean + 1.e-6).to(tl.float64)).to(tl.float32)
+        else:
+            mean = _double_mean_128(x, block)
+            inv = tl.rsqrt(mean + 1.e-6)
+        norm = (x * inv[:, None] * weight[None, :]).to(tl.bfloat16).to(tl.float32)
+        a, b = tl.split(tl.reshape(norm, (block, 64, 2)))
+        freq = tl.load(F + (pid * block // 32) * freq_stride + col)
+        c, s = tl.split(tl.reshape(freq, (64, 2)))
+        tail = (row % 8 >= 6)[:, None]
+        re = tl.where(tail, tl.fma(-b, s[None, :], a * c[None, :]),
+                      tl.fma(a, c[None, :], -b * s[None, :]))
+        im = tl.where(tail, a * s[None, :] + b * c[None, :],
+                      tl.fma(b, c[None, :], a * s[None, :]))
+        out = tl.reshape(tl.join(re, im), (block, 128)).to(tl.bfloat16).to(tl.float32)
+        tl.store(dest, out.to(tl.float8e4nv).to(tl.uint8, bitcast=True))
+
+
+def prepare_fp8_qkv(q, k, v, qw, kw, freqs, output, base):
+    block = 16
+    _prepare_fp8_qkv[(q.size(1) * 32 // block, 3)](
+        q, k, v, qw, kw, torch.view_as_real(freqs), output,
+        q.stride(1), freqs.stride(0) * 2, base, q.size(1) == 4608, block,
+        num_warps=4, enable_fp_fusion=False,
+    )

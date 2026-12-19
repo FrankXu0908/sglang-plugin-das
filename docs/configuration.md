@@ -51,6 +51,24 @@ set +a
 
 本仓 `hcu_sglang` 已包含来源插件的配置开关和 `hcu` 入口；具体以当前代码为准，不假定存在统一的 `HCU_DISABLE_OPS` 或额外配置服务。
 
+### FLUX.2 Klein 9B 的 FP8 FlashAttention
+
+在加载插件的服务进程启动前设置开关，重启后生效。
+
+```bash
+export SGLANG_HCU_FLUX2_FP8_FA=1
+```
+
+加载 E4M3FN 权重，保留 `--attention-backend torch_sdpa` 和 `--enable-torch-compile false`。
+开关默认关闭，取消变量或设为 `0` 即恢复原路径。仅对单卡 gfx938、单图、无掩码、
+512 个文本 token 和 4096 个图像 token 的 Klein 9B eager 前向启用。
+其他形状、BF16 权重和其他后端继续使用原路径。
+
+双流和单流首次命中时分别打印 `FLUX.2 double stream fused QKV + FP8 FA active`
+和 `FLUX.2 single stream fused QKV + FP8 FA active`。融合算子对 Q、K 做 RMSNorm 和 RoPE，
+将三路激活以单位缩放转换到 FP8 E4M3FN。现有 FlashAttention 库读取 FP8 并返回 BF16。
+需要支持该输入输出组合的海光 flash-attn 构建。FP8 会改变 BF16 注意力的数值结果。
+
 ### Diffusion 在线 FP8 权重粒度
 
 ```bash

@@ -7480,6 +7480,12 @@ Adapter 和其他模型的启动默认值保持不变。
 
 早期隔离实验使用社区 SGLang 1.0.0、BW1101 gfx938、BF16、单卡 eager、1024×1024、4 步。各配置 15 次，基线、联合 8 B 和联合 16 B 混合版 HTTP 中位数分别为 1750.91、1686.94、1684.31 ms，同提示词和轮次的 JPEG SHA-256 一致。16 B 算子对拍覆盖五种行数、四种输入种子和有无残差。该性能数据来自隔离实验，验证范围集中于单卡 eager。
 
+### 2026-12-19 Klein 9B FP8 FlashAttention
+
+通过[配置开关](configuration.md#flux2-klein-9b-的-fp8-flashattention)在现有 diffusion 注册器中按需注册双流与单流 forward Hook。复用原投影、输出层和单流 RMSNorm 归约。双流按文本、图像分别写入连续的 QKV 缓冲区，单流直接读取合并投影的跨步视图。Triton 保留归一化及 RoPE 的 BF16 舍入，按本次 DTK 复数乘法的运算顺序处理每八行中的最后两行。V 在前处理的另一个程序组转换，FA 读取三路 E4M3FN，输出 BF16。使用单位缩放，未引入动态缩放。
+
+在 BW1101 gfx938、SGLang 1.0.0、官方 FP8 权重、torch_sdpa、单卡 eager 下，固定 1024×1024、4 步、seed 42、guidance 1，5 条提示词各 3 轮。原插件和开启后的 HTTP 中位耗时分别为 1280.30 和 1069.13 ms。两条流均打印命中日志，64×64 预热走原路径。开启后 15 张 JPEG 的 SHA-256 与独立 FP8 转换参考全部相同。此前隔离实验逐字节对齐 640 层次的 QKV，插件服务验证的是最终图片。未验证与 BF16 的画质等价性、其他软件版本和其他硬件。两组启动均记录了 AITER 注册告警，本路径直接调用 flash-attn。
+
 ## 2026-12-18 DSA backend get_schedule 1.0.0 兼容
 
 承接 GLM-5.2-Channel-INT4-w4a8 起服。现象：DSA backend 构造阶段报 `TypeError: 'NoneType' object is not callable`，堆栈为 `current_dsa/backend.py` 的 `_validate_flashmla_sparse_q8_backend(mixed_chunk_enabled=get_schedule().enable_mixed_chunk, ...)`。
