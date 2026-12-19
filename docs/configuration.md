@@ -424,6 +424,24 @@ NUMA 两项和 AITER AG 在固定上游已默认开启，PLE inplace SiLU 已默
 | `qwen38-flash-next-channel-fp8` | qwen4_exp，逐通道 FP8 权重和逐 token 动态 FP8 激活 |
 | `qwen38-flash-next-channel-int8` | qwen4_exp 或 qwen4_moe，逐通道 INT8 权重和逐 token 动态 INT8 激活，也匹配仅提供 slimquant_w8a8 压缩配置的 qwen4_moe |
 
+### Qwen4-35B-A3B BF16 的 PLE offload
+
+使用本地正式权重或带 `text_config.source_model_type=qwen4_moe` 的转换配置，
+显式传入 `--ple-offload-embedding` 后，[35B BF16 启动配方](../hcu_sglang/launch_configs/qwen4-35b-a3b-bf16.yaml)
+会核对 PLE 表的形状和类型。后端为默认的 `pinned` 或显式指定为 `pinned` 时，
+配方自动提供 `HSA_USERPTR_FOR_PAGED_MEM=0`。该变量影响整个服务进程的 HSA
+分配，启动器在需要补值时用更新后的环境重新执行命令。可在启动日志中核对
+`HSA_USERPTR_FOR_PAGED_MEM=0(auto)` 和各 rank 的 `pinned=True`。
+
+若希望沿用 USERPTR，在启动前显式导出 `HSA_USERPTR_FOR_PAGED_MEM=1`。
+显式环境变量优先于配置和自动值。省略 offload 参数、使用
+`--no-ple-offload-embedding`、选择 `file` 后端或设置
+`SGLANG_PLE_PIN_MEMORY=off` 都会跳过自动补值。仅在外部配置中启用 offload
+的调用方仍可手动设置 HSA 变量。GTT 不足时原有的普通内存注册回退仍然有效，
+此时可能再次使用 USERPTR。
+
+### 通用配置
+
 这些 BF16 计算配方默认设置 `SGLANG_HCU_QWEN4_KV_STORAGE=1`，使用 1.0.0 原生
 KVStorage 接口。PD 角色另启用 `SGLANG_HCU_QWEN4_PD`。W4A8 保留原有专用开关。
 在标准 dispatcher 的 BF16 gated SiLU EP 路径上，AITER 按本地专家数选择

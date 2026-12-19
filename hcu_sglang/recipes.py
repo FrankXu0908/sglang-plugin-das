@@ -43,6 +43,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 LOG = logging.getLogger("hcu_sglang.recipes")
@@ -233,6 +234,32 @@ def _eval_auto(spec: dict, args: dict) -> str | None:
 # resolution
 
 
+def _qwen4_35b_pinned_ple(args: dict, env: dict) -> bool:
+    if (not args.get("ple_offload_embedding") or not args.get("model_path")
+            or args.get("ple_offload_backend") != "pinned"):
+        return False
+    if str(env.get("SGLANG_PLE_PIN_MEMORY", "auto")).strip().lower() == "off":
+        return False
+    try:
+        config = json.loads((Path(args["model_path"]) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(config, dict):
+        return False
+    text = _text_config(config)
+    if config.get("model_type") != "qwen4_moe" and not (
+        config.get("model_type") == "qwen4_exp" and text.get("source_model_type") == "qwen4_moe"
+    ):
+        return False
+    if _norm_dtype(text.get("ple_embedding_dtype") or "bfloat16") != "bfloat16":
+        return False
+    if any(c.get("quantization_config") or c.get("compression_config") for c in (config, text)):
+        return False
+    from hcu_sglang.models.qwen.ple_probe import is_qwen4_35b_ple
+
+    return is_qwen4_35b_ple(SimpleNamespace(**text))
+
+
 def resolve(recipe: dict, args: dict, inherited: dict | None = None,
             configured: dict | None = None) -> tuple[dict, dict]:
     """Merge the four layers; return (env, sources).
@@ -243,6 +270,9 @@ def resolve(recipe: dict, args: dict, inherited: dict | None = None,
     env = dict(os.environ if inherited is None else inherited)
     explicit = dict(env)
     configured = dict(configured or {})
+
+    if recipe.get("name") == "qwen4-35b-a3b-bf16":
+        args = {**args, "qwen4_35b_pinned_ple": _qwen4_35b_pinned_ple(args, {**configured, **explicit})}
 
     auto: dict[str, str] = {}
     for key, spec in (recipe.get("auto") or {}).items():
@@ -463,6 +493,7 @@ _VALUE_KEYS = (
     "disaggregation_mode", "disaggregation_transfer_backend",
     "quantization", "kv_cache_dtype", "attention_backend", "speculative_algorithm",
     "dtype", "context_length", "moe_runner_backend", "prefill_delayer_queue_min_ratio",
+    "ple_offload_backend",
 )
 
 
@@ -506,6 +537,7 @@ def parse_launch_args(argv: list[str]) -> dict:
             args[name] = True
         i += 1
     args.setdefault("disaggregation_transfer_backend", "mooncake")
+    args.setdefault("ple_offload_backend", "pinned")
     ratio = args.get("prefill_delayer_queue_min_ratio")
     if isinstance(ratio, str):
         try:

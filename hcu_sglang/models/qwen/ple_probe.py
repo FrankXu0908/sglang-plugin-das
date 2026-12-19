@@ -19,6 +19,19 @@ from __future__ import annotations
 from typing import Callable, Optional, Tuple
 
 
+def is_qwen4_35b_ple(config) -> bool:
+    return (
+        getattr(config, "model_type", None) in ("qwen4_exp_text", "qwen4_moe_text")
+        and getattr(config, "num_hidden_layers", None) == 40
+        and getattr(config, "hidden_size", None) == 2048
+        and getattr(config, "num_experts", None) == 256
+        and getattr(config, "num_experts_per_tok", None) == 8
+        and getattr(config, "moe_intermediate_size", None) == 512
+        and getattr(config, "ple_layer_ids", None) == [2]
+        and getattr(config, "ngram_vocab_size_base", None) == 10_000_000
+    )
+
+
 def ngram_probe_name(prefix: str) -> str:
     """Map the NGramMethods constructor prefix to the ngram table name that
     quant ignore/target regexes are written against."""

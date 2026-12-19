@@ -74,6 +74,7 @@
 - [2026-12-17 DeepSeek-V4.1 Flash 1017 的 IFB 和 PD 分离适配](#2026-12-17-deepseek-v41-flash-1017-的-ifb-和-pd-分离适配)
 - [2026-12-18 DeepSeek-V4.1 的 CP8 分层预填充](#2026-12-18-deepseek-v41-的-cp8-分层预填充)
 - [2026-12-17 SGLang 1.0.0 的 GLM 分离与 KVStorage](#2026-12-17-sglang-100-的-glm-分离与-kvstorage)
+- [2026-12-18 Qwen4-35B BF16 PLE 启动默认值](#2026-12-18-qwen4-35b-bf16-ple-启动默认值)
 
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -7451,6 +7452,20 @@ AROUND Hook 3 项和版本兼容 26 项通过，版本兼容测试在导入时�
 
 对照官方 SGLang 1.0.0 源码核查槽位、建池及注册表复位流程。本地 Torch CPU 环境通过 GLM 运行时、AROUND Hook、Hook 保护和工具契约共 50 项测试。工具契约在临时仓库中以本地对象复制和 `update-ref` 准备引用，保留原断言。另用官方 `forward_state_slots` 核对两种池、显式传槽与请求行开关的 8 种组合。L0 和离线导览检查通过。全仓测试受本地依赖限制，未执行 HCU 多卡、设备图回放和端到端精度验证。
 
+## 2026-12-18 Qwen4-35B BF16 PLE 启动默认值
+
+在 SGLang 1.0.0 分支的 Qwen4-35B-A3B BF16 配方中补齐 #213 所需的启动环境。
+触发条件、覆盖方式和回退行为见[配置管理](configuration.md#qwen4-35b-a3b-bf16-的-ple-offload)。
+
+模型配置与 BF16 PLE 表匹配、命令行显式启用 `--ple-offload-embedding` 且后端为
+`pinned` 时，Plugin 在启动阶段自动补充 `HSA_USERPTR_FOR_PAGED_MEM=0`。
+启动与分配阶段共用 PLE 结构判断。保留显式配置、关闭 pin 的选项和 GTT 不足时的注册回退。
+Adapter 和其他模型的启动默认值保持不变。
+
+在 Linux CPU 环境使用 SGLang 1.0.0 运行 96 项相关测试，全部通过。
+另用模拟的 HCU 检测跑通 5 组真实进程重启测试。全仓 unittest 与基线 `d2bb01e`
+均运行 703 项，出现相同的 2 项失败、9 项错误，另跳过 51 项。
+本次未在 1.0.0 上验证 HCU 双卡分配、融合算子或端到端精度。
 ## 2026-12-19 FLUX.2-klein-9B FP8 权重和 gfx938 融合
 
 沿用 SGLang 1.0.0 加载迭代器，支持直接加载官方打包的 E4M3 FP8 checkpoint。加载时校验 QKV、SwiGLU 和 AdaLN 的形状并按目标参数布局拆分。等 scale 的投影分片保留 FP8 原字节，静态标量 GEMM 沿用 `torch._scaled_mm`。

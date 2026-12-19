@@ -10,6 +10,9 @@ match:
   quantization: null
 
 auto:
+  HSA_USERPTR_FOR_PAGED_MEM:
+    when: {ple_offload_embedding: true, ple_offload_backend: pinned, qwen4_35b_pinned_ple: true}
+    value: "0"
   SGLANG_HCU_QWEN4_PD:
     when: {disaggregation_mode: [prefill, decode]}
     value: "1"

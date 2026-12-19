@@ -25,7 +25,7 @@ _PLE_OOM_EXCEPTIONS = (RuntimeError, getattr(torch, "AcceleratorError", RuntimeE
 
 import functools
 from hcu_sglang.layers.dp_attention import _aiter_reduce_scatter_tensor
-from hcu_sglang.models.qwen.ple_probe import probe_ngram_quant_flags
+from hcu_sglang.models.qwen.ple_probe import is_qwen4_35b_ple, probe_ngram_quant_flags
 
 @functools.lru_cache(maxsize=1)
 def _etp_rs_min_tokens() -> int:
@@ -310,14 +310,7 @@ def _prefer_pinned_bf16_ple(config) -> bool:
     return (
         os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
         and _ple_pin_requested()
-        and getattr(config, "model_type", None) in ("qwen4_exp_text", "qwen4_moe_text")
-        and getattr(config, "num_hidden_layers", None) == 40
-        and getattr(config, "hidden_size", None) == 2048
-        and getattr(config, "num_experts", None) == 256
-        and getattr(config, "num_experts_per_tok", None) == 8
-        and getattr(config, "moe_intermediate_size", None) == 512
-        and getattr(config, "ple_layer_ids", None) == [2]
-        and getattr(config, "ngram_vocab_size_base", None) == 10_000_000
+        and is_qwen4_35b_ple(config)
     )
 
 
