@@ -2,12 +2,46 @@ from __future__ import annotations
 
 from functools import lru_cache
 from importlib.util import find_spec
+import logging
 
 import torch
 import torch.nn.functional as F
 
 from hcu_sglang.config import diffusion_fp8_weight_scale, fp8_per_token_per_tensor_impl
 from hcu_sglang.utils.detection import _supports_fp8
+
+
+logger = logging.getLogger(__name__)
+
+
+def _is_flux2_klein_9b() -> bool:
+    from sglang.multimodal_gen.runtime.server_args.server_args import get_global_server_args
+
+    try:
+        config = get_global_server_args().pipeline_config
+    except ValueError:
+        return False
+    return (
+        type(config).__name__ == "Flux2KleinPipelineConfig"
+        and config.dit_config.arch_config.hidden_size == 4096
+    )
+
+
+@lru_cache(maxsize=1)
+def _log_flux2_equal_scales() -> None:
+    logger.info("FLUX.2 Klein 9B equal-scale FP8 weights skip requantization")
+
+
+def around_requantize(original, weight, weight_scale, logical_widths):
+    if (
+        weight_scale.ndim == 1
+        and weight_scale.numel() > 0
+        and _is_flux2_klein_9b()
+        and torch.equal(weight_scale, weight_scale[:1].expand_as(weight_scale))
+    ):
+        _log_flux2_equal_scales()
+        return weight_scale[0], weight
+    return original(weight, weight_scale, logical_widths)
 
 
 def _needs_w8a16(device: torch.device) -> bool:
@@ -168,6 +202,11 @@ def register_hooks(registry=None):
         "sglang.multimodal_gen.runtime.layers.quantization.fp8."
         "Fp8LinearMethod.apply",
         around_apply,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.multimodal_gen.runtime.layers.quantization.fp8.requantize_with_max_scale",
+        around_requantize,
         HookType.AROUND,
     )
     if diffusion_fp8_weight_scale() != "stock":

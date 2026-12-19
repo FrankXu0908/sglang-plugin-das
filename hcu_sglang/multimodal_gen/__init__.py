@@ -29,7 +29,7 @@ def register() -> None:
     for name in (
         "wan_sla", "loader.integration", "platform", "config_compat",
         "profiling", "attention", "minimax_h3", "qknorm_rope", "runtime.layers.quantization.fp8",
-        "runtime.layers.attention.local_attention",
+        "runtime.layers.attention.local_attention", "flux2_fusion_hooks", "flux2_vae_fusion_hooks",
     ):
         import_module(f"hcu_sglang.multimodal_gen.{name}").register_hooks(
             DiffusionRegistry

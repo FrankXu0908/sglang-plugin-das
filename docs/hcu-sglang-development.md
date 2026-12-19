@@ -7450,3 +7450,11 @@ AROUND Hook 3 项和版本兼容 26 项通过，版本兼容测试在导入时�
 4. `hook_guard.register_once()` 在空表且零写入时失败，允许在 `reset()` 或 `clear()` 后重试。部分写入和缺少 `_hooks` 的情况仍受重复注册保护。
 
 对照官方 SGLang 1.0.0 源码核查槽位、建池及注册表复位流程。本地 Torch CPU 环境通过 GLM 运行时、AROUND Hook、Hook 保护和工具契约共 50 项测试。工具契约在临时仓库中以本地对象复制和 `update-ref` 准备引用，保留原断言。另用官方 `forward_state_slots` 核对两种池、显式传槽与请求行开关的 8 种组合。L0 和离线导览检查通过。全仓测试受本地依赖限制，未执行 HCU 多卡、设备图回放和端到端精度验证。
+
+## 2026-12-19 FLUX.2-klein-9B FP8 权重和 gfx938 融合
+
+沿用 SGLang 1.0.0 加载迭代器，支持直接加载官方打包的 E4M3 FP8 checkpoint。加载时校验 QKV、SwiGLU 和 AdaLN 的形状并按目标参数布局拆分。等 scale 的投影分片保留 FP8 原字节，静态标量 GEMM 沿用 `torch._scaled_mm`。
+
+单卡 gfx938 的 FLUX.2-klein-9B 启用残差门控、带或不带残差的 AdaLN、单流 Q/K RMSNorm 和 VAE ResNet GroupNorm + SiLU。融合入口保持 BF16 中间舍入，并按布局和形状逐位比较后启用。AdaLN 在至少 1024 行且所有指针满足 16 B 对齐时使用 `dwordx4`，小形状和仅 8 B 对齐的输入使用 `dwordx2`。VAE 非连续布局回到原生。HIP 源码随 wheel 打包，运行时由现有容器中的 `hipcc` 编译，失败时沿原调用链回退。
+
+早期隔离实验使用社区 SGLang 1.0.0、BW1101 gfx938、BF16、单卡 eager、1024×1024、4 步。各配置 15 次，基线、联合 8 B 和联合 16 B 混合版 HTTP 中位数分别为 1750.91、1686.94、1684.31 ms，同提示词和轮次的 JPEG SHA-256 一致。16 B 算子对拍覆盖五种行数、四种输入种子和有无残差。该性能数据来自隔离实验，验证范围集中于单卡 eager。

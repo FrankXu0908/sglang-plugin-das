@@ -15,7 +15,20 @@ def around_inspect_safetensors(original, safetensors_list):
 
 
 def around_resolve_quant_load_spec(original, **kwargs):
-    if not is_hcu() or kwargs["model_cls"].__name__ != "MiniMaxH3DiTModel":
+    if not is_hcu():
+        return original(**kwargs)
+    model_cls = kwargs["model_cls"]
+    if model_cls.__name__ == "Flux2Transformer2DModel":
+        if kwargs.get("checkpoint_quant_config") is None and kwargs.get("gguf_file") is None:
+            from hcu_sglang.multimodal_gen.loader.flux2_weights import inspect_flux2_fp8_checkpoint
+
+            config = inspect_flux2_fp8_checkpoint(
+                kwargs["safetensors_list"], model_cls.param_names_mapping
+            )
+            if config is not None:
+                kwargs["checkpoint_quant_config"] = config
+        return original(**kwargs)
+    if model_cls.__name__ != "MiniMaxH3DiTModel":
         return original(**kwargs)
     args = kwargs["server_args"]
     if kwargs.get("gguf_file") is not None or args.transformer_weights_path is None:

@@ -6,6 +6,8 @@ from contextvars import ContextVar
 from inspect import signature
 import logging
 
+from hcu_sglang.utils.detection import is_hcu
+
 
 logger = logging.getLogger(__name__)
 _streaming_model_class: ContextVar[type | None] = ContextVar(
@@ -25,7 +27,30 @@ def around_transformer_state_dict_model(original_fn, *args, **kwargs):
         _is_bitsandbytes_quant_config,
     )
 
-    arguments = signature(original_fn).bind(*args, **kwargs).arguments
+    bound = signature(original_fn).bind(*args, **kwargs)
+    arguments = bound.arguments
+    if (
+        arguments["model_cls"].__name__ == "Flux2Transformer2DModel"
+        and arguments.get("weights_iterator") is None
+        and is_hcu()
+    ):
+        from hcu_sglang.multimodal_gen.loader.flux2_weights import (
+            flux2_fp8_weights_iterator,
+            is_packed_flux2_fp8_checkpoint,
+        )
+
+        weight_files = arguments["weight_files"]
+        if is_packed_flux2_fp8_checkpoint(weight_files):
+            config = arguments["init_params"]["config"]
+            hidden_size = config.num_attention_heads * config.attention_head_dim
+            logger.info("Converting packed FLUX.2 FP8 weights while loading")
+            arguments["weights_iterator"] = flux2_fp8_weights_iterator(
+                weight_files,
+                arguments["model_cls"].param_names_mapping,
+                hidden_size=hidden_size,
+                mlp_hidden_size=int(hidden_size * config.mlp_ratio),
+            )
+            args, kwargs = bound.args, bound.kwargs
     enabled = _should_use_streaming_state_dict_load(arguments["server_args"])
     if _is_bitsandbytes_quant_config(arguments["init_params"].get("quant_config")):
         enabled = False
