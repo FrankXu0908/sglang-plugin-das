@@ -15,7 +15,7 @@ def after_add_cli_args(result, parser):
         parser.add_argument(
             "--speculative-draft-lm-head-vp-size",
             type=int, choices=(1, 4, 8, 16), default=None,
-            help="Node-local vocabulary parallelism for EAGLE draft LM-head top-1.",
+            help="Node-local vocabulary parallelism for EAGLE or DSPARK draft LM-head top-1.",
         )
     return result
 
@@ -29,6 +29,36 @@ def before_from_cli_args(cls, args):
 
 
 def validate(view):
+    target_size = int(os.environ.get("SGLANG_DSPARK_TARGET_LM_HEAD_VP_SIZE", "1"))
+    if target_size not in (1, 4, 8, 16):
+        raise ValueError("DSPARK target LM-head VP size must be one of 1, 4, 8, 16")
+    if view.speculative_algorithm != "DSPARK":
+        if target_size > 1:
+            raise ValueError("Target LM-head VP requires DSPARK")
+        return _validate_eagle(view)
+    size = vp_size()
+    if size == target_size == 1:
+        return {}
+    from hcu_sglang.utils.detection import is_hcu
+
+    if not is_hcu() or not view.device.startswith(("cuda", "hip", "hcu")):
+        raise ValueError("DSPARK LM-head VP requires the HCU plugin on a HIP device")
+    if (
+        view.tp_size != view.attn_dp_size
+        or view.attn_cp_size != 1
+        or view.pp_size != 1
+        or not view.enable_dp_lm_head
+        or view.tp_size % (view.nnodes * size)
+        or view.tp_size % (view.nnodes * target_size)
+        or (size > 1 and target_size > 1 and size != target_size)
+        or view.enable_lora
+        or view.enable_fp32_lm_head
+    ):
+        raise ValueError("DSPARK VP requires node-local TP=DP, CP1/PP1, DP LM-head without LoRA/FP32 head")
+    return {}
+
+
+def _validate_eagle(view):
     size = vp_size()
     if size == 1:
         return {}

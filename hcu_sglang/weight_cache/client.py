@@ -11,7 +11,7 @@ from sglang.srt.weight_cache.ipc_loader import (
     TORCH_IPC_BACKEND, _initialize_model, compute_env_stamp, current_platform, get_exec,
     get_parallel, get_socket_path, hash_quant_config, logger, recv_msg, send_msg,
 )
-from .protocol import CacheConfig, check_ipc_quant_support, collect_layout_env, compute_weight_layout_stamp
+from .protocol import CacheConfig, check_ipc_quant_support, collect_layout_env, compute_weight_layout_stamp, is_hcu_dsv41_w4a8_ipc
 from .transport import get_client_transport_backend
 
 
@@ -36,12 +36,18 @@ class ChannelwiseIpcLoader(upstream.IpcModelLoader):
         # (client mode) or serving wrong-numerics IPC weights. Checked here so
         # it applies regardless of whether the daemon is reachable.
         quant_method, engine_quant_config = self._resolve_engine_quant(model_config)
-        check_ipc_quant_support(quant_method, engine_quant_config, where="client")
+        model_arch = (model_config.hf_config.architectures or [""])[0]
+        check_ipc_quant_support(quant_method, engine_quant_config, where="client", model_arch=model_arch)
 
         # Try to fetch state from daemon
         cache_data = self._fetch_from_cache(model_config, device_config)
 
         if cache_data is None:
+            if is_hcu_dsv41_w4a8_ipc(quant_method, engine_quant_config, model_arch):
+                raise RuntimeError(
+                    f"[IpcModelLoader] DSV4.1 W4A8 cache is absent at {self.socket_path}. "
+                    "Start the matching weight cache daemon before starting the client."
+                )
             if self.weight_cache_mode == "daemon":
                 raise RuntimeError(
                     f"[IpcModelLoader] Weight cache daemon not available at "
@@ -148,6 +154,20 @@ class ChannelwiseIpcLoader(upstream.IpcModelLoader):
             )
             if result.keep_alive:
                 model._ipc_imported_extra_tensors = result.keep_alive
+
+        from hcu_sglang.utils.detection import is_hcu
+
+        if is_hcu():
+            from hcu_sglang.layers.quantization.slimquant_w4a8_marlin import HCUW4A8Int8DeepEPMoEMethod
+
+            for layer in model.modules():
+                method = getattr(layer, "quant_method", None)
+                if isinstance(method, HCUW4A8Int8DeepEPMoEMethod):
+                    if method.use_mega_moe:
+                        layer.mega_l1_weights = (layer.w13_weight, layer.w13_weight_scale)
+                        layer.mega_l2_weights = (layer.w2_weight, layer.w2_weight_scale)
+                    else:
+                        method.configure_deepep_dispatcher(layer)
 
         hook = getattr(model, "post_ipc_weight_load", None)
         if hook is not None:
@@ -487,13 +507,10 @@ class ChannelwiseIpcLoader(upstream.IpcModelLoader):
 
             quant_method, quant_config = self._resolve_engine_quant(model_config)
 
+            model_arch = (model_config.hf_config.architectures or [""])[0]
             engine_config = CacheConfig(
                 model_path=model_config.model_path,
-                model_arch=(
-                    model_config.hf_config.architectures[0]
-                    if model_config.hf_config.architectures
-                    else ""
-                ),
+                model_arch=model_arch,
                 tp_size=tp_size,
                 tp_rank=tp_rank,
                 pp_size=pp_size,
@@ -513,7 +530,7 @@ class ChannelwiseIpcLoader(upstream.IpcModelLoader):
                 dtype=str(model_config.dtype),
                 revision=model_config.revision or "",
                 **compute_env_stamp(),
-                weight_layout_stamp=compute_weight_layout_stamp(),
+                weight_layout_stamp=compute_weight_layout_stamp(hcu_dsv41_w4a8=is_hcu_dsv41_w4a8_ipc(quant_method, quant_config, model_arch)),
             )
 
             logger.info(

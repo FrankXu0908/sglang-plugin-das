@@ -709,6 +709,7 @@ class DeepSeekV4IndexerPool(KVCache):
         use_fp4_indexer: Optional[bool] = None,
         global_page_size: Optional[int] = None,
         packed_fp4_layout: bool = False,
+        direct_int8: bool = False,
     ):
         super().__init__(
             size,
@@ -726,6 +727,15 @@ class DeepSeekV4IndexerPool(KVCache):
         if use_fp4_indexer is None:
             use_fp4_indexer = get_exec().kernel.enable_deepseek_v4_fp4_indexer
         self.use_fp4_indexer = use_fp4_indexer
+        self.direct_int8 = direct_int8
+        if self.direct_int8:
+            from hcu_sglang.models.deepseek.current_v4.hcu_backend.lightop_indexer import (
+                validate_int8_indexer,
+            )
+
+            validate_int8_indexer()
+            if self.use_fp4_indexer or index_head_dim != 128 or page_size != 64:
+                raise ValueError("DSV4.1 INT8 Indexer requires 128-dimensional keys and 64-slot pages")
         # packed_fp4_layout keeps the fused [payload | scale] page rows that the
         # Triton store and readback use on every platform; otherwise HIP fp4 takes
         # the split payload / scale layout of the aiter c4 kernels.
@@ -740,7 +750,7 @@ class DeepSeekV4IndexerPool(KVCache):
         # indexer pool. Keep the feature target-only in that case, matching
         # Spark's explicit draft-worker opt-out.
         self.use_int8_index_k_cache = (
-            int8_requested and self.layer_num > 0 and self.size > 0
+            not direct_int8 and int8_requested and self.layer_num > 0 and self.size > 0
         )
         if self.use_int8_index_k_cache:
             validate_int8_index_k_cache(
@@ -757,6 +767,8 @@ class DeepSeekV4IndexerPool(KVCache):
         self._create_buffer()
 
     def get_bytes_per_token(self) -> int:
+        if self.direct_int8:
+            return 132
         return get_dsv4_indexer_bytes_per_token(
             self.index_head_dim, self.use_fp4_indexer
         )
@@ -1295,7 +1307,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             self.request_window = RequestWindow(
                 make_window_pool,
                 num_slots=self.num_req_slots,
-                layers=stage_layer_num,
+                layers=swa_layer_num,
                 page_size=swa_page_size,
                 capacity=self.sliding_window + (online_mtp_max_draft_tokens or 0),
                 workspace_rows=(self.num_req_slots + 1) * self.sliding_window
@@ -1598,6 +1610,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     (f"c{ratio}_indexer_scale", source) for source in sources
                 )
         return layout
+
+    def get_swa_window_layer_ids(self):
+        return range(self._stage_start, self._stage_end)
 
     def get_state_transfer_layout(self) -> List[Tuple[str, int]]:
         """Descriptors for SWA and token-addressed compression state."""
@@ -1926,12 +1941,15 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     def pd_kv_layout(self) -> str:
         """The main and compressed KV layouts, which PD peers must share."""
         if self.uniform_fp8:
-            return KVLayout.UNIFORM_FP8.value
-        compressed = [
-            f"c{ratio}:{self.compressed_kv_layout(ratio).value}"
-            for ratio in sorted(set(self.compression_ratios) - {0})
-        ]
-        return ",".join([self.kv_layout.value, *compressed])
+            layout = [KVLayout.UNIFORM_FP8.value]
+        else:
+            layout = [self.kv_layout.value] + [
+                f"c{ratio}:{self.compressed_kv_layout(ratio).value}"
+                for ratio in sorted(set(self.compression_ratios) - {0})
+            ]
+        if any(getattr(pool, "direct_int8", False) for pool in self.index_pools.values()):
+            layout.append("dsv41_index_k:int8")
+        return ",".join(layout)
 
     def _make_indexer_pool(
         self,
@@ -1952,6 +1970,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         ``global_page_size`` is the model-wide logical page size, as for
         :meth:`_make_kv_pool`."""
         if force_fp4:
+            direct_int8 = envs.SGLANG_DSV41_HCU_INT8_INDEXER.get()
             pool = DeepSeekV4IndexerPool(
                 size,
                 page_size,
@@ -1960,7 +1979,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 layer_num,
                 device,
                 enable_memory_saver,
-                use_fp4_indexer=True,
+                use_fp4_indexer=not direct_int8,
+                direct_int8=direct_int8,
                 global_page_size=global_page_size,
                 # The low-ratio pools go through store_fp4_index_k_cache and
                 # get_index_k_fp4 / get_index_k_dequant, never the aiter c4 kernels.

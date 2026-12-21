@@ -27,6 +27,7 @@ COPIES = {"topk_source": MOE / "topk_source.py", "hash_topk_source": MOE / "hash
 UPSTREAM_FILES = {"topk_source": "topk.py", "hash_topk_source": "hash_topk.py"}
 # parameters the copy adds to a function it takes over; each keeps its default
 HCU_PARAMETERS = {
+    "_post_process_topk_ids": {"shared_experts_already_appended"},
     "grouped_topk_gpu": {"num_token_non_padded", "expert_location_dispatch_info"},
     "_biased_grouped_topk_postprocess": {"output_int64"},
     "biased_grouped_topk_gpu": {

@@ -193,6 +193,12 @@ class StorageHooks(unittest.TestCase):
         modules.start()
         self.addCleanup(modules.stop)
 
+    def test_optional_admission_condition_still_votes(self):
+        queue = NS(gloo_group=object())
+        with patch.object(admission, "all_reduce_cpu_flags", return_value=[1]) as reduce:
+            self.assertTrue(admission.vote(queue, None))
+            reduce.assert_called_once_with([0], (queue.gloo_group,), maximum=True)
+
     def test_resolution_and_queue_bindings(self):
         radix = importlib.import_module("hcu_sglang.disagg.glm53_decode_radix")
         for mode in ("prefill", "decode", "null"):
@@ -752,6 +758,7 @@ class Release100(unittest.TestCase):
                 _publish_destination=Mock(),
                 note_destinations_queued=Mock(),
             )
+            queue.scheduler.enable_lora = None
             self.mods["sglang.srt.disaggregation.utils"].prepare_abort = Mock()
             if failure:
                 req = entry.req

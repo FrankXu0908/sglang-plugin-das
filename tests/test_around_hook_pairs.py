@@ -79,11 +79,14 @@ class CpuImports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         module.__getattr__ = Dependency().__getattr__
         module.__all__ = []
         module.DispatchOutput = module.CombineInput = object
+        if module.__name__ == "sglang.srt.layers.moe.topk":
+            module.TopK = type("TopK", (), {})
 
 
 def setup_registry():
     spec = importlib.util.find_spec("sglang")
     sys.meta_path.insert(0, CpuImports())
+    import_module("sglang.srt.layers.moe.topk")
     registry = import_module("sglang.srt.plugins.hook_registry")
     environ = import_module("sglang.srt.environ")
     if spec and spec.origin:

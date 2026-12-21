@@ -11,10 +11,12 @@ the index-key projection.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Optional, Union
 
 import torch
 
+from hcu_sglang.jit_overlay_loader import around_load_jit
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -41,7 +43,9 @@ def _cache_store_view(k_cache, kv_input, layout, page_size):
 
 
 @cache_once
-def _jit_c1_module(head_dim: int, rope_dim: int, page_size: int, layout: KVLayout):
+def _jit_c1_module(
+    head_dim: int, rope_dim: int, page_size: int, layout: KVLayout, cacheless: bool
+):
     args = make_cpp_args(
         head_dim,
         rope_dim,
@@ -49,7 +53,9 @@ def _jit_c1_module(head_dim: int, rope_dim: int, page_size: int, layout: KVLayou
         layout.cpp_name,
         is_arch_support_pdl(),
     )
-    return load_jit(
+    # The HCU overlay publishes the latent without storing main KV on non-owners.
+    loader = partial(around_load_jit, load_jit) if cacheless else load_jit
+    return loader(
         make_name("c1_decode"),
         *args,
         cuda_files=["deepseek_v4/c1.cuh"],
@@ -102,7 +108,10 @@ def c1_decode_norm_rope_store(
         out = kv_input.new_empty((num_tokens, head_dim))
 
     layout = KVLayout.parse(layout)
-    module = _jit_c1_module(head_dim, freqs_cis.shape[-1], page_size, layout)
+    cache = _cache_store_view(k_cache, kv_input, layout, page_size)
+    module = _jit_c1_module(
+        head_dim, freqs_cis.shape[-1], page_size, layout, cache.shape[0] == 0
+    )
     module.decode_fusion(
         kv_input,
         out,
@@ -110,8 +119,7 @@ def c1_decode_norm_rope_store(
         freqs_cis,
         positions,
         out_loc,
-        # HIP's fp8_e4m3_t is uint8_t, so the kernel matches the fp8 pool as bytes
-        _cache_store_view(k_cache, kv_input, layout, page_size),
+        cache,
         float(eps),
     )
     return out
@@ -123,6 +131,7 @@ def _jit_c2_module(
     rope_dim: int,
     page_size: int,
     layout: KVLayout,
+    cacheless: bool,
 ) -> Module:
     args = make_cpp_args(
         head_dim,
@@ -131,7 +140,8 @@ def _jit_c2_module(
         layout.cpp_name,
         is_arch_support_pdl(),
     )
-    return load_jit(
+    loader = partial(around_load_jit, load_jit) if cacheless else load_jit
+    return loader(
         make_name("c2"),
         *args,
         cuda_files=["deepseek_v4/c2.cuh"],
@@ -185,7 +195,10 @@ def c2_decode_norm_rope_store(
         out = kv_input.new_empty((num_tokens, head_dim), dtype=torch.bfloat16)
 
     layout = KVLayout.parse(layout)
-    module = _jit_c2_module(head_dim, freqs_cis.shape[-1], page_size, layout)
+    cache = _cache_store_view(k_cache, kv_input, layout, page_size)
+    module = _jit_c2_module(
+        head_dim, freqs_cis.shape[-1], page_size, layout, cache.shape[0] == 0
+    )
     module.decode_fusion(
         kv_input,
         kv_state,
@@ -196,8 +209,7 @@ def c2_decode_norm_rope_store(
         raw_out_loc,
         eps,
         freqs_cis,
-        # HIP's fp8_e4m3_t is uint8_t, so the kernel matches the fp8 pool as bytes
-        _cache_store_view(k_cache, kv_input, layout, page_size),
+        cache,
         ring_size,
         draft_len,
     )
@@ -241,7 +253,10 @@ def c2_prefill_norm_rope_store(
         out = kv_input.new_empty((num_tokens, head_dim), dtype=torch.bfloat16)
 
     layout = KVLayout.parse(layout)
-    module = _jit_c2_module(head_dim, freqs_cis.shape[-1], page_size, layout)
+    cache = _cache_store_view(k_cache, kv_input, layout, page_size)
+    module = _jit_c2_module(
+        head_dim, freqs_cis.shape[-1], page_size, layout, cache.shape[0] == 0
+    )
     module.prefill_fusion(
         kv_input,
         kv_state,
@@ -252,8 +267,7 @@ def c2_prefill_norm_rope_store(
         raw_out_loc,
         eps,
         freqs_cis,
-        # HIP's fp8_e4m3_t is uint8_t, so the kernel matches the fp8 pool as bytes
-        _cache_store_view(k_cache, kv_input, layout, page_size),
+        cache,
         ring_size,
         extend_start_loc,
         extend_seq_lens,

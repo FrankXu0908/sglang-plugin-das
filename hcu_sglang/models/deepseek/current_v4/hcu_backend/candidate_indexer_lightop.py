@@ -48,7 +48,13 @@ class LightopCandidateIndexer:
     def publish_decode(self, inputs: IndexerInputs, page_indices: torch.Tensor, raw_indices: Optional[torch.Tensor]=None) -> LightopBlockTable:
         metadata = inputs.metadata
         seq_lens = _int32_lens(metadata.compressed_seq_lens)
-        logits = deep_gemm_fp4_paged_mqa_logits((inputs.q_fp4, inputs.q_sf), inputs.k_cache, inputs.weights, seq_lens, metadata.page_table, metadata.deep_gemm_metadata, metadata.max_compressed_seq_len, table_block_size=metadata.compressed_page_size, rows_per_request=metadata.rows_per_request)
+        if inputs.native_int8:
+            logits = lightop_indexer.paged_mqa_logits_int8(
+                inputs.q_fp4, inputs.k_cache, inputs.weights, seq_lens,
+                metadata.page_table, metadata.max_compressed_seq_len, metadata.compressed_page_size,
+            )
+        else:
+            logits = deep_gemm_fp4_paged_mqa_logits((inputs.q_fp4, inputs.q_sf), inputs.k_cache, inputs.weights, seq_lens, metadata.page_table, metadata.deep_gemm_metadata, metadata.max_compressed_seq_len, table_block_size=metadata.compressed_page_size, rows_per_request=metadata.rows_per_request)
         main_stream = torch.cuda.current_stream()
         producer_ready = torch.cuda.Event()
         producer_ready.record(main_stream)
@@ -56,7 +62,10 @@ class LightopCandidateIndexer:
         self._dense_topk(logits, seq_lens, metadata, page_indices, raw_indices)
         with torch.cuda.stream(self.alt_stream):
             self.alt_stream.wait_event(producer_ready)
-            table = self._block_table(logits, seq_lens, metadata, need_raw_indices=raw_indices is not None)
+            table = self._block_table(
+                logits, seq_lens, metadata, need_raw_indices=raw_indices is not None,
+                native_int8=inputs.native_int8,
+            )
             for t in (table.phys_blocks, table.valid_lens, table.schedule, table.logical_blocks):
                 if t is not None:
                     t.record_stream(main_stream)
@@ -69,7 +78,7 @@ class LightopCandidateIndexer:
     def _dense_topk(logits, seq_lens, metadata, page_indices, raw_indices) -> None:
         topk_transform_paged(logits, seq_lens, metadata.page_table, page_indices, metadata.compressed_page_size, raw_indices)
 
-    def _block_table(self, logits: torch.Tensor, seq_lens: torch.Tensor, metadata, need_raw_indices=False) -> LightopBlockTable:
+    def _block_table(self, logits: torch.Tensor, seq_lens: torch.Tensor, metadata, need_raw_indices=False, native_int8=False) -> LightopBlockTable:
         page_table = metadata.page_table
         if need_raw_indices:
             assert metadata.compressed_page_size % self.block_size == 0
@@ -84,7 +93,7 @@ class LightopCandidateIndexer:
             slots = metadata.page_table.gather(1, starts // page_size) * page_size + starts % page_size
             phys_blocks = torch.where(kept, slots // self.block_size, -1).to(torch.int32)
         schedule = None
-        if lightop_indexer.schedule_rows_supported(valid_lens.numel()):
+        if not native_int8 and lightop_indexer.schedule_rows_supported(valid_lens.numel()):
             schedule = lightop_indexer.get_paged_mqa_logits_schedule(valid_lens)
         return LightopBlockTable(phys_blocks=phys_blocks, valid_lens=valid_lens, schedule=schedule, logical_blocks=logical_blocks)
 
@@ -93,7 +102,16 @@ class LightopCandidateIndexer:
         assert isinstance(table, LightopBlockTable), type(table)
         if raw_indices is not None:
             assert table.logical_blocks is not None, "HiSparse requires logical candidate blocks"
-        logits = lightop_indexer.paged_mqa_logits_fp4((inputs.q_fp4, inputs.q_sf), inputs.k_cache, inputs.weights, table.valid_lens, table.phys_blocks, table.schedule, self.topk_blocks * self.block_size, table_block_size=self.block_size)
+        if inputs.native_int8:
+            from lightop.attention import sparse_paged_mqa_logits
+
+            logits = sparse_paged_mqa_logits(
+                inputs.q_fp4, inputs.k_cache, inputs.weights, table.valid_lens,
+                table.phys_blocks, self.topk_blocks * self.block_size, is_prefill=False,
+                table_block_size=self.block_size, clean_logits=False,
+            )
+        else:
+            logits = lightop_indexer.paged_mqa_logits_fp4((inputs.q_fp4, inputs.q_sf), inputs.k_cache, inputs.weights, table.valid_lens, table.phys_blocks, table.schedule, self.topk_blocks * self.block_size, table_block_size=self.block_size)
         topk_transform_paged(logits, table.valid_lens, table.phys_blocks, page_indices, self.block_size, raw_indices)
         if raw_indices is not None:
             compact = raw_indices.long()

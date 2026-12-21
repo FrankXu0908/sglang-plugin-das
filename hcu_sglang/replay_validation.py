@@ -1,5 +1,6 @@
 from __future__ import annotations
 from sglang.srt.arg_groups import deepseek_v4_hook as N
+from hcu_sglang.config import cp_cache_layer_split_enabled
 from hcu_sglang.utils.detection import is_hcu
 
 _is_hcu = is_hcu()
@@ -54,7 +55,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
     if cfg.enable_encoder_swa_bounded_replay:
         hcu_layer_split_replay = (
             _is_hcu
-            and getattr(cfg, "enable_cp_cache_layer_split", False)
+            and cp_cache_layer_split_enabled()
             and cfg.disaggregation_mode == "prefill"
             and cfg.enable_prefill_cp
             and cfg.cp_strategy == "interleave"

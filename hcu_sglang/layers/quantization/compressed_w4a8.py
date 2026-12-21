@@ -144,6 +144,7 @@ class HCUW4A8Int8TPMoEMethod(_HCUW4A8Int8MoEMethod):
 
 class HCUW4A8Int8DeepEPMoEMethod(_HCUW4A8Int8MoEMethod):
     hcu_w4a8_hipc = True
+    hcu_ct_w4a8_hipc = True
 
     def __init__(self, quant_config, *, use_mega_moe: bool = False):
         if use_mega_moe:
@@ -450,6 +451,37 @@ def around_get_quant_method(original, config, layer, prefix):
     ):
         return original(config, layer, prefix)
     backend = get_moe_a2a_backend()
+    is_dsv41 = _is_dsv41_config(config.target_scheme_map, config.ignore)
+    if is_dsv41 and backend.is_none() and get_moe_runner_backend().is_triton():
+        try:
+            scheme = _projection_scheme(config, layer, prefix)
+        except ValueError:
+            return original(config, layer, prefix)
+        if _is_channel_w4a8_scheme(scheme):
+            from hcu_sglang.layers.quantization.compressed_w4a8_tp import (
+                HCUCompressedTensorsW4A8Int8DynamicMoE,
+            )
+            from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+                CompressedTensorsFusedMoEMethod,
+            )
+
+            layer.scheme = HCUCompressedTensorsW4A8Int8DynamicMoE(config, scheme["weights"])
+            return CompressedTensorsFusedMoEMethod(config)
+        return original(config, layer, prefix)
+    if is_dsv41 and (
+        backend.is_megamoe() or (backend.is_deepep() and get_moe_runner_backend().is_deep_gemm())
+    ):
+        try:
+            scheme = _projection_scheme(config, layer, prefix)
+        except ValueError:
+            return original(config, layer, prefix)
+        if not _is_channel_w4a8_scheme(scheme):
+            return original(config, layer, prefix)
+        from hcu_sglang.layers.quantization.slimquant_w4a8_marlin import (
+            HCUW4A8Int8DeepEPMoEMethod as Dsv41DeepEPMoEMethod,
+        )
+
+        return Dsv41DeepEPMoEMethod(config, use_mega_moe=backend.is_megamoe())
     method_kwargs = {}
     if backend.is_megamoe():
         method = HCUW4A8Int8DeepEPMoEMethod
@@ -473,6 +505,18 @@ def around_get_quant_method(original, config, layer, prefix):
     return original(config, layer, prefix)
 
 
+def around_invoke_fused_moe(original, *args, **kwargs):
+    from hcu_sglang.utils.detection import is_hcu
+
+    if is_hcu():
+        import inspect
+        values = inspect.signature(original).bind(*args, **kwargs).arguments
+        if values.get("use_int4_w4a16", False) and values.get("per_channel_quant", False):
+            from hcu_sglang.layers.moe.ct_w4a8_triton import run_w4a8
+            return run_w4a8(original, *args, **kwargs)
+    return original(*args, **kwargs)
+
+
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -486,5 +530,10 @@ def register_hooks():
     HookRegistry.register(
         "sglang.srt.models.deepseek_v2.DeepseekV2ForCausalLM.shared_experts_fusion_disable_reason",
         shared_experts_fusion_disable_reason,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.kernels.ops.moe.fused_moe_triton_kernels.invoke_fused_moe_kernel",
+        around_invoke_fused_moe,
         HookType.AROUND,
     )

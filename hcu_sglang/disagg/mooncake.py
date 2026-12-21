@@ -216,17 +216,33 @@ def send_kvcache_generic(
             transfer_blocks.append((src_addr, dst_addr, length))
         return transfer_blocks
 
+    def transfer(transfer_blocks):
+        ret = self._transfer_data(mooncake_session_id, transfer_blocks)
+        if ret != 0:
+            logger.error(
+                "Mooncake transfer rejected: session=%s state=%s blocks=%s "
+                "bytes=%s entries(src_base,dst_base,item_bytes)=%s "
+                "first_blocks(src,dst,bytes)=%s",
+                mooncake_session_id,
+                state_type,
+                len(transfer_blocks),
+                sum(block[2] for block in transfer_blocks),
+                layers_params,
+                transfer_blocks[:8],
+            )
+        return ret
+
     # Worker function for processing a single layer
     def process_layer(src_ptr: int, dst_ptr: int, item_len: int) -> int:
         transfer_blocks = set_transfer_blocks(src_ptr, dst_ptr, item_len)
-        return self._transfer_data(mooncake_session_id, transfer_blocks)
+        return transfer(transfer_blocks)
 
     # Worker function for processing all layers in a batch
     def process_layers(layers_params: List[Tuple[int, int, int]]) -> int:
         transfer_blocks = []
         for src_ptr, dst_ptr, item_len in layers_params:
             transfer_blocks.extend(set_transfer_blocks(src_ptr, dst_ptr, item_len))
-        return self._transfer_data(mooncake_session_id, transfer_blocks)
+        return transfer(transfer_blocks)
 
     if (
         self.enable_custom_mem_pool
@@ -274,7 +290,7 @@ def send_kvcache_generic(
                     dst_addr = dst_ptr + int(decode_index[0]) * item_len
                     length = item_len * len(prefill_index)
                     transfer_blocks.append((src_addr, dst_addr, length))
-            return self._transfer_data(mooncake_session_id, transfer_blocks)
+            return transfer(transfer_blocks)
 
         for start in range(
             0,
@@ -381,6 +397,7 @@ def is_generic_kvcache_state_type(self, st: StateType) -> bool:
         StateType.SWA_RING,
         StateType.DSV4_REQUEST_STATE,
         StateType.REQUEST_ROW,
+        StateType.DSV41_SWA_WINDOW,
         StateType.BLOCK_SCALE,
         StateType.BLOCK_SCALE_SWA,
     )
@@ -394,6 +411,7 @@ def requires_exact_state_index_match(self, st: StateType) -> bool:
         StateType.SWA_RING,
         StateType.DSV4_REQUEST_STATE,
         StateType.REQUEST_ROW,
+        StateType.DSV41_SWA_WINDOW,
     )
 
 

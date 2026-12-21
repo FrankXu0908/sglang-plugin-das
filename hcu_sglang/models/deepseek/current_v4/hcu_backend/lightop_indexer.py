@@ -58,7 +58,12 @@ def candidate_block_mask(logits: torch.Tensor, seq_lens: torch.Tensor, topk_bloc
 def lightop_paged_indexer_available() -> bool:
     """True when the paged fp4 decode indexer can run on LightOp: HCU, the flag
     on, and a LightOp build providing the paged ABI and the candidate table."""
-    if not (_is_hcu and envs.SGLANG_USE_LIGHTOP_DSV41_PAGED_INDEXER.get()):
+    if not _is_hcu:
+        return False
+    if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get():
+        validate_int8_indexer()
+        return True
+    if not envs.SGLANG_USE_LIGHTOP_DSV41_PAGED_INDEXER.get():
         return False
     mods = _lightop_modules()
     if mods is None:
@@ -75,7 +80,7 @@ def lightop_paged_indexer_available() -> bool:
 @functools.cache
 def lightop_paired_rows_available() -> bool:
     """True when paged_mqa_logits_fp4 accepts rows_per_request > 1."""
-    if not lightop_paged_indexer_available():
+    if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get() or not lightop_paged_indexer_available():
         return False
     (_, attention) = _lightop_modules()
     return attention.PAGED_MQA_LOGITS_FP4_ABI >= _PAIRED_ROWS_ABI
@@ -90,6 +95,61 @@ def _int32_lens(lens: torch.Tensor) -> torch.Tensor:
     if lens.dtype != torch.int32:
         lens = lens.to(torch.int32)
     return lens.contiguous()
+
+
+@functools.cache
+def validate_int8_indexer() -> None:
+    if not _is_hcu:
+        raise RuntimeError("SGLANG_DSV41_HCU_INT8_INDEXER=1 requires HCU")
+    modules = _lightop_modules()
+    if modules is None:
+        raise RuntimeError("SGLANG_DSV41_HCU_INT8_INDEXER=1 requires LightOp INT8 Indexer")
+    op, attention = modules
+    for module, names in (
+        (op, (
+            "dsv41_indexer_rope_int8", "dsv41_gather_index_k_int8",
+            "_indexer_logits_paged_int8", "prefill_sparse_native_prepare_query",
+            "dsv41_candidate_block_table", "dsv41_mqa_prefill_metadata",
+        )),
+        (attention, (
+            "dsv41_indexer_rope_int8", "dsv41_gather_index_k_int8",
+            "paged_mqa_logits", "sparse_paged_mqa_logits", "mqa_logits",
+            "dsv41_candidate_block_table",
+        )),
+    ):
+        for name in names:
+            if not callable(getattr(module, name, None)):
+                raise RuntimeError(f"DSV4.1 INT8 Indexer LightOp is missing {name}")
+    if getattr(op, "_indexer_logits_paged_int8_abi", 0) < 1:
+        raise RuntimeError("DSV4.1 INT8 Indexer requires LightOp paged/consumer ABI 1")
+
+
+def paged_mqa_logits_int8(q, k_cache, weights, context_lens, block_table, width, page_size):
+    from lightop.attention import paged_mqa_logits
+
+    if page_size != k_cache.shape[1]:
+        raise ValueError("full INT8 Indexer page table must match its storage page")
+    return paged_mqa_logits(
+        q, k_cache.view(torch.int8), weights, _int32_lens(context_lens),
+        block_table, None, width, clean_logits=False,
+    )
+
+
+def mqa_logits_int8_chunk(q, kv, weights, lengths, key_starts, segments, start, end, width):
+    from lightop.attention import mqa_logits
+
+    logits = torch.full((end - start, width), -torch.inf, device=q.device, dtype=torch.float32)
+    for request, lc, _, lo, hi in segments:
+        if lc:
+            keys = slice(key_starts[request], key_starts[request + 1])
+            mqa_logits(
+                q[lo:hi], kv[0][keys], weights[lo:hi], torch.zeros_like(lengths[lo:hi]),
+                lengths[lo:hi].contiguous(), kv_scale=kv[1][keys], clean_logit=True,
+                D_out=logits[lo - start:hi - start], native_int8=True,
+            )
+    return logits
+
+
 _SCHEDULE_BLOCK_KV = 64
 _LEGACY_SCHEDULE_ALIGNED_ROWS = frozenset(list(range(64, 1025, 64)) + [2048, 4096, 8192])
 MAX_SCHEDULE_ROWS = 16384

@@ -39,8 +39,8 @@ from hcu_sglang.models.deepseek.current_v4.execution.fused_mhc import (
     norm_hosting_sinkhorn_operand,
 )
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import is_gfx95_supported
 from hcu_sglang.utils.detection import is_hcu
+from sglang.srt.utils import is_gfx95_supported
 
 live_rows = gfx95_dense.live_rows
 wo_a_fp8_grid_matmul = gfx95_dense.wo_a_fp8_grid_matmul
@@ -76,7 +76,7 @@ def fused_rmsnorm_int8_operand_eligible(*linears) -> bool:
 def init_wo_small_op_fusion(attn) -> None:
     if not (attn.is_dsv41 and envs.SGLANG_OPT_DSV41_SMALL_OP_FUSION.get()):
         return
-    from hcu_sglang.layers.quantization import channelwise_fp8 as fp8
+    from hcu_sglang.layers.quantization import channelwise_fp8 as fp8, channelwise_int8
 
     heads, groups, dim = attn.n_local_heads, attn.n_local_groups, attn.head_dim
     rope_dim = attn.qk_rope_head_dim
@@ -94,7 +94,15 @@ def init_wo_small_op_fusion(attn) -> None:
     attn.fuse_fp8_small_ops = bool(
         attn.wo_a_channelwise_fp8 and fp8.transform_quant_available()
     )
+    attn.fuse_int8_small_ops = (
+        _is_hcu and attn.wo_a_int8 and channelwise_int8.transform_quant_available(
+            groups, attn.o_lora_rank, heads // groups * dim
+        )
+    )
     if attn.wo_b.input_is_parallel:
+        attn.fuse_wo_b_int8 = attn.fuse_int8_small_ops and opt_into_int8_operand(
+            attn.wo_b, quantized_only=True
+        )
         attn.fuse_wo_b_fp8 = attn.fuse_fp8_small_ops and linear_takes_fp8_operand(
             attn.wo_b
         )
@@ -107,6 +115,17 @@ def init_fused_rmsnorm_operand(attn) -> None:
     attn.fused_rmsnorm_int8_operand = attn.is_dsv41 and (
         fused_rmsnorm_int8_operand_eligible(attn.wq_b)
     )
+
+def opt_shared_expert_into_fused_silu_mul_quant(mlp) -> None:
+    shared_experts = getattr(mlp, "shared_experts", None)
+    if shared_experts is None:
+        return
+    down_proj = shared_experts.down_proj
+    fp8 = envs.SGLANG_USE_FUSED_SILU_MUL_FP8_QUANT
+    down_proj.fused_silu_mul_fp8_quant_enabled = _is_hcu and fp8.is_set() and fp8.get()
+    if _is_hcu and envs.SGLANG_USE_FUSED_SILU_MUL_QUANT.get():
+        down_proj.fused_silu_mul_int8_quant_enabled = opt_into_int8_operand(down_proj)
+
 
 
 # ---- MqaAttentionBase / MQALayer ----
@@ -123,6 +142,8 @@ def init_mqa_layer(attn, quant_config) -> None:
     attn._wq_b_native_consumer_checked = False
     attn._wq_b_native_consumer = False
     attn._wo_b_fp8_grid_operand = None
+    if getattr(attn, "indexer", None) is not None:
+        opt_into_int8_operand(attn.indexer.wq_b)
 
 
 def wo_a_emits_fp8_grid(attn) -> bool:
@@ -252,10 +273,12 @@ def attention_inv_rope(
 
 
 def init_decoder_layer(layer, quant_config) -> None:
-    """The ROCm state of DeepseekV4DecoderLayerBase.__init__. input_layernorm also emits the
+    """The ROCm state of DeepseekV4DecoderLayer.__init__. input_layernorm also emits the
     pre-quantized operand of the dense projections (whether wqkv_a consumes native MXFP8
     resolves on first use), and on gfx950 one launch runs hc_post, the pre-collapse and
-    the mixing stats; the kernel only supports hc_mult 4."""
+    the mixing stats; the kernel only supports hc_mult 4. On HCU V4.1 Flash the fused
+    boundary's two norm launches also emit the per-token FP8 / INT8 operand of wqkv_a
+    (or wq_a + wkv) and of the shared experts' gate_up."""
     layer.fused_rmsnorm_fp8_quant = gfx95_dense.fused_rmsnorm_fp8_quant_eligible(
         quant_config
     )
@@ -269,6 +292,8 @@ def init_decoder_layer(layer, quant_config) -> None:
         and layer.hc_pre_from_prev_sublayer
         and layer.hc_mult == 4
     )
+    layer.attn_norm_fp8_operand = layer.attn_norm_int8_operand = False
+    layer.ffn_norm_fp8_operand = layer.ffn_norm_int8_operand = False
     if (
         _is_hcu
         and layer.hc_boundary_fused
@@ -286,19 +311,6 @@ def init_decoder_layer(layer, quant_config) -> None:
             layer.ffn_norm_fp8_operand, layer.ffn_norm_int8_operand = (
                 _norm_operand_route([shared_experts.gate_up_proj])
             )
-
-
-def _norm_operand_route(linears) -> Tuple[bool, bool]:
-    if all(linear_takes_fp8_operand(linear) for linear in linears):
-        return True, False
-    return False, all(opt_into_int8_operand(linear) for linear in linears)
-
-
-def fused_boundary_allowed(forward_batch, tail) -> bool:
-    if not _is_hcu:
-        return True
-    mode = forward_batch.forward_mode
-    return tail is None and (mode.is_decode_or_idle() or mode.is_target_verify())
 
 
 def hc_post(cfg, x, residual, post, comb) -> Optional[torch.Tensor]:
@@ -349,9 +361,7 @@ def input_norm(
         if coefficients is not None:
             coefficients.materialize()
         x_quant, hidden_states = fused_rmsnorm_fp8_quant(
-            hidden_states,
-            layer.input_layernorm.weight,
-            layer.rms_norm_eps,
+            hidden_states, layer.input_layernorm.weight, layer.rms_norm_eps,
             e8m0=_x_quant_e8m0(layer),
         )
         return hidden_states, x_quant
@@ -370,3 +380,29 @@ def input_norm(
     if coefficients is not None:
         coefficients.materialize()
     return layer.input_layernorm(hidden_states), None
+
+
+def _norm_operand_route(linears) -> Tuple[bool, bool]:
+    """(fp8, int8): which per-token operand the boundary's Triton norm may emit for
+    linears; the int8 check opts each linear into its input_quant_args pair."""
+    if all(linear_takes_fp8_operand(linear) for linear in linears):
+        return True, False
+    return False, all(opt_into_int8_operand(linear) for linear in linears)
+
+
+def fused_boundary_allowed(forward_batch, tail) -> bool:
+    """Whether this forward may take the fused mHC boundary at all.
+
+    Non-HCU is a no-op: it returns True and the caller still gates on ``_is_hip`` and on
+    the per-layer ``hc_boundary_fused``. HCU runs the boundary only on decode / target
+    verify batches — prefill keeps the lightop path, and so does any forward carrying a
+    late-layer tail.
+
+    The result depends on the batch alone, never on the layer, so the model loop hoists
+    it out of the layer loop. Keep that invariant (or re-hoist it) if a per-layer tail
+    ever has to run the boundary.
+    """
+    if not _is_hcu:
+        return True
+    mode = forward_batch.forward_mode
+    return tail is None and (mode.is_decode_or_idle() or mode.is_target_verify())

@@ -51,29 +51,33 @@ def test_mhc_entry_physical_rows():
     assert not core._can_defer_mhc_repeat_cp_split(x, batch, 4, 8, 0)
 
 
-def test_mhc_bf16x3_threshold():
+@pytest.mark.parametrize("rows", [128, 4095, 4096])
+def test_mhc_bf16x3_threshold(rows):
     import lightop
     from lightop import split_bf16_hc_weight, split_tf32_hc_weight
     from hcu_sglang.models.deepseek.current_v4.execution import mhc
+    from hcu_sglang.utils.detection import get_gcn_arch
     from sglang.srt.environ import envs
 
     torch.manual_seed(727)
-    arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
-    rows = 4096 if arch in ("gfx928", "gfx936") else 128
     x = torch.randn(rows, 4, 5120, device="cuda", dtype=torch.bfloat16)
+    supports_bf16x3 = rows >= 4096 or get_gcn_arch(x.device.index).split(":", 1)[0] == "gfx938"
     fn = torch.randn(24, 20480, device="cuda") * 0.003
     hc = SimpleNamespace(
         fn=fn, scale=torch.ones(3, device="cuda"), base=torch.zeros(24, device="cuda"),
-        cfg=SimpleNamespace(sinkhorn_iters=20, rms_eps=1e-6, eps=1e-6, mult=4),
+        cfg=SimpleNamespace(sinkhorn_iters=20, rms_eps=1e-6, eps=1e-6, mult=4, cp_prefill=False),
         tf32_parts=split_tf32_hc_weight(fn), bf16_parts=split_bf16_hc_weight(fn),
     )
     platform = SimpleNamespace(is_sm90=False, is_sm100=False, is_blackwell=False)
     with patch.object(mhc, "get_platform", return_value=platform), patch.object(mhc, "_use_hcu_hc_mix_stats", True):
         with envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.override(rows), patch.object(
             lightop, "hc_mix_stats_sinkhorn_bf16x3", wraps=lightop.hc_mix_stats_sinkhorn_bf16x3
-        ) as bf16x3:
+        ) as bf16x3, patch.object(
+            lightop, "hc_mix_stats_sinkhorn_deepgemm", wraps=lightop.hc_mix_stats_sinkhorn_deepgemm
+        ) as tf32:
             fast = mhc.mix_stats(hc, x)
-            bf16x3.assert_called_once()
+            assert bf16x3.call_count == int(supports_bf16x3)
+            assert tf32.call_count == int(not supports_bf16x3)
         with envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.override(rows + 1), patch.object(
             lightop, "hc_mix_stats_sinkhorn_deepgemm", wraps=lightop.hc_mix_stats_sinkhorn_deepgemm
         ) as tf32:
@@ -109,6 +113,9 @@ def test_compressor_gathers_one_payload(ratio, local_rows, keep, expect_local):
                             encoder_swa_compress_rows=keep)
     with envs.SGLANG_OPT_DSV41_CP_LOCAL_COMPRESSOR_PROJECTION.override(True), patch.object(
         backend, "get_parallel", return_value=SimpleNamespace(attn_cp_size=cp_size, attn_cp_rank=rank)
+    ), patch(
+        "hcu_sglang.models.deepseek.current_v4.hcu_backend.compat.is_dsa_prefill_cp_round_robin_split",
+        return_value=False,
     ), patch.object(backend, "cp_materialize_global_token_order", side_effect=gather):
         backend.DeepseekV4AttnBackend._forward_low_ratio_sources_cp(
             owner, layer=layer, x=x[rank::cp_size], q_lora=None, positions=None,

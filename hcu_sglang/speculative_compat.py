@@ -130,6 +130,15 @@ def commit_mamba_states_after_verify(
     )
 
 
+def around_dflash_top_p_renorm_prob(original, probs, top_ps):
+    if not is_hcu() or probs.device.type != "cuda":
+        return original(probs, top_ps)
+
+    from sglang.kernels.ops.sampling.renorm_triton import top_p_renorm_probs_triton
+
+    return top_p_renorm_probs_triton(probs, top_ps)
+
+
 def register_hooks() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -142,6 +151,11 @@ def register_hooks() -> None:
         around_sample_tree_target_tokens,
     )
 
+    HookRegistry.register(
+        "sglang.srt.speculative.dflash_utils._dflash_top_p_renorm_prob",
+        around_dflash_top_p_renorm_prob,
+        HookType.AROUND,
+    )
     HookRegistry.register(
         "sglang.srt.speculative.eagle_utils._can_use_sparse_uno_tree_target_sampling",
         around_can_use_sparse_target_sampling,

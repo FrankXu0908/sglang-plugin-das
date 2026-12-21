@@ -1,0 +1,452 @@
+{
+  "schema_version": 1,
+  "created": "2026-11-22",
+  "scope": "W4A8 DSV4.1 Flash decode optimization migration; standalone channelwise FP8 projections excluded by user; HCU acceptance pending",
+  "official_sha": "baa9befa381511cd4d56f83980951e5a45fffc6d",
+  "baselines": {
+    "das": {
+      "sha": "ee0cfdbdd553f036c89a3492deddb831493e002e",
+      "dirty": [
+        " M docs/internal/README_BF16_FLASHMLA.md",
+        "?? python/sglang.zip"
+      ]
+    },
+    "plugin": {
+      "sha": "f9145926f54c6d1945e0fe8cccaf5103ce362f27",
+      "dirty": [
+        " M architecture.html",
+        " M docs/dsv41-flash-epd-deployment.md",
+        " M docs/dsv41-flash-w4a8-decode-migration.md",
+        " M docs/hcu-sglang-development.md",
+        " M hcu_sglang/layers/attention/debug_flash_mla_adapter.py",
+        " M hcu_sglang/models/deepseek/current_v4/execution/core.py",
+        " M tests/runtime/dsv41_decode_cpu.py",
+        " M tests/runtime/dsv41_epd_cpu.py",
+        " M tests/runtime/flashmla_masked_kv_gpu.py"
+      ]
+    },
+    "adapter": {
+      "sha": "58c986d81a5f0079fbb5c895b81c6a5b69806c81",
+      "dirty": [
+        " M hcu_adapter/flashinfer/__init__.py",
+        " M sgl_kernel/sampling.py",
+        " M skills/hcu-adapter-dev/references/shadow-matrix.md",
+        " M tests/kernels/test_sampling.py"
+      ]
+    }
+  },
+  "source_policy": "Committed DAS blobs only; dirty source and ZIP excluded; original dirty plugin input preserved; no adapter or official edits",
+  "source_files": [
+    {
+      "path": "python/sglang/kernels/ops/gemm/bf16_fp32.py",
+      "blob": "3070fed55616c4e7f1be1239549214cf03c6a6ac",
+      "sha256": "4c56094bcc29168d98a0e53a8e8efc1cbb4cacf2942262041385bb5d5b0f829f"
+    },
+    {
+      "path": "python/sglang/kernels/ops/layernorm/mhc.py",
+      "blob": "5b514e6326fbca2dfb14957dff51ed17d9b34918",
+      "sha256": "14078becab71a4554637d48ff4dbc1a738375d64a9afa07097769a3bfff82bd1"
+    },
+    {
+      "path": "python/sglang/kernels/ops/moe/fused_moe_triton_kernels.py",
+      "blob": "f2f9d876a99a591b6f39ccbaa07cc919cb846207",
+      "sha256": "f89f860a2850ad9c1d39b0de9728786df49a682482efd87b3849d643c48e5256"
+    },
+    {
+      "path": "python/sglang/srt/environ.py",
+      "blob": "6fdc6bb5c61c292474e5b8fbfd4ac7a62a8dd7d2",
+      "sha256": "68911f6cd294a9998d60a882f455a1255b226b94294a264a57ae3ced1d9fb2ed"
+    },
+    {
+      "path": "python/sglang/srt/layers/engram.py",
+      "blob": "4a576f93e88fd8db7bf422f068b5de00f009275e",
+      "sha256": "081ee60f939206dbc8dad5b56df329559139a29b6be56991790d72aefec03471"
+    },
+    {
+      "path": "python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a8_int8_moe.py",
+      "blob": "779e16dc8bd6787ef78e65a154f3e6378e7afa47",
+      "sha256": "d22d2e1d0515b6b5962d127a1bbc72d8be7efe34f68ae128007e0a65f44446ee"
+    },
+    {
+      "path": "python/sglang/srt/layers/quantization/dsv41_channelwise_fp8.py",
+      "blob": "89030a9930c9fd6c52a483892de9250872f4428f",
+      "sha256": "e05e621a6de581d501408c6d0a5e6b9fc3dc9c3f9c3839e553e34af9185d136e"
+    },
+    {
+      "path": "python/sglang/srt/layers/quantization/dsv41_channelwise_fp8_checkpoint.py",
+      "blob": "a3b22fab288b0f49da2fc5a24822bafc520e6516",
+      "sha256": "a97ab6457ab7822c863861af70b799d215fbb512487fc3c60e4737f7d567fa39"
+    },
+    {
+      "path": "python/sglang/srt/layers/quantization/unquant.py",
+      "blob": "35ee22470e95fb1c0bf6032855387d2e6b69ab5c",
+      "sha256": "1329c2159434b0849efe57315445f0b501b43174d7e7fc719fa318908b0dc702"
+    },
+    {
+      "path": "python/sglang/srt/models/deepseek_v4.py",
+      "blob": "96153703a1402c408008078e62aa72d466ca23f6",
+      "sha256": "0f0cc198da760b381c12b9a860f2036307800a84d425521afe7bf5d9581f3aa9"
+    },
+    {
+      "path": "python/sglang/srt/models/deepseek_v4_dspark.py",
+      "blob": "23bdfdb33bfcf2c6dcdcd9e10fc44fee9a297661",
+      "sha256": "2be445ebf6d85e39869d41f707e2ea6f51002790fb9a54f38ea68af828b9ea62"
+    },
+    {
+      "path": "python/sglang/srt/models/deepseek_v4_mhc.py",
+      "blob": "03ac2368ae2286571e71d5371951c323acf15d02",
+      "sha256": "6fe0ecc200442db6c9d465fb2d38c4f8dac9ec71683434a7d5d7a65959697d22"
+    },
+    {
+      "path": "python/sglang/srt/speculative/draft_lm_head_vp.py",
+      "blob": "60eff94a8a7f2cdbdf3aaafbe28093c53c0ec456",
+      "sha256": "b04211dbe25e9b6730f78dd81907689f4cd8fc5130460e7a2c7cd2a7c9e22789"
+    },
+    {
+      "path": "python/sglang/srt/speculative/dspark_components/dspark_draft_sampler.py",
+      "blob": "757321d28c545226139dffc476404fa80dc4b33a",
+      "sha256": "f57a88f34f39d285de82fbfd8db8509ae23189b9955bc3235c24757dec4ebd3d"
+    },
+    {
+      "path": "python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py",
+      "blob": "067a3f9468ed551b1f75d8122c094480bfc5cee5",
+      "sha256": "8c718d71a3a0edb83df2e95ac6d624b0b1f116ded0472357515bb87498c24d3d"
+    }
+  ],
+  "official_selected_blob_refs": [
+    {
+      "path": "python/sglang/kernels/ops/gemm/bf16_fp32.py",
+      "official_oid": "50f40afa59abe28bf0b7cad090d428b0b1a752d8"
+    },
+    {
+      "path": "python/sglang/kernels/ops/moe/fused_moe_triton_kernels.py",
+      "official_oid": "592dcf31978f9e3234908aed92f7ea3118fb0972"
+    },
+    {
+      "path": "python/sglang/srt/environ.py",
+      "official_oid": "77b16ef36f7fce2064048e72deff7646d82b1064"
+    },
+    {
+      "path": "python/sglang/srt/layers/engram.py",
+      "official_oid": "71fc553dce59be93295b4a2a66098ba08797c60c"
+    },
+    {
+      "path": "python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a8_int8_moe.py",
+      "official_oid": "835d50b3699fa1b1216a14c109f7ce95f503ae63"
+    },
+    {
+      "path": "python/sglang/srt/layers/quantization/unquant.py",
+      "official_oid": "a133eb57046edca372db23f425d8329e70db100e"
+    },
+    {
+      "path": "python/sglang/srt/models/deepseek_v4.py",
+      "official_oid": "55e900b69face37524eeb39fb29ee7d75e915b11"
+    },
+    {
+      "path": "python/sglang/srt/models/deepseek_v4_dspark.py",
+      "official_oid": "62b57766582dcfbed071c8f4f3a5d347328264f3"
+    },
+    {
+      "path": "python/sglang/srt/models/deepseek_v4_mhc.py",
+      "official_oid": "b483f71754666ca065e60cbf9865be5a5d2fbb10"
+    },
+    {
+      "path": "python/sglang/srt/speculative/draft_lm_head_vp.py",
+      "official_oid": null
+    },
+    {
+      "path": "python/sglang/srt/speculative/dspark_components/dspark_draft_sampler.py",
+      "official_oid": "3797bbcae4dad835e5ee1c8da14ffd85dce77c2f"
+    },
+    {
+      "path": "python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py",
+      "official_oid": "6bf618cbc0e77dedc97718850824ceacf1e1f7d9"
+    }
+  ],
+  "pre_change_local_sha256": {
+    "hcu_sglang/speculative_vp/config.py": "59525476b52b64384e75d39ce09e8bc1d8cb3e5a63e0d517f81bea47a729341f",
+    "hcu_sglang/speculative_vp/__init__.py": "65c01fbca4dbc2da2de704e0976d5b9dfa4d6ce679ebbf436c50a1b5d09eefdc",
+    "hcu_sglang/speculative_dspark_worker.py": "a2c1a005059b2380d93a97c5eb6943c78dea7b14e1c6aed48d86e66c59a163fe",
+    "hcu_sglang/models/deepseek/current_v4/dspark.py": "a9f4216544622f0cfe381cdf6ea2a261ffa5340f909ce8ad786ee3eb5c27000b",
+    "hcu_sglang/layers/engram.py": "f857b7b79d0bd6cc1dcbfab2004fbc970fce5f818b6758833a91c44f42faa717",
+    "hcu_sglang/models/deepseek/current_v4/execution/mhc.py": "b69a5d5ee305cec4fa818e4f20e5cdbe6af8056dc394330becfc56c26f153ba1",
+    "hcu_sglang/layers/quantization/compressed_w4a8.py": "e98d38dd7781ae8295c745a16e3a40bba3ac58c51849568ef40a9cbddd70f715",
+    "hcu_sglang/models/deepseek/current_v4/hcu_backend/bf16_fp32.py": "a2d35c0b243bf4c18467aecf88bd947d3d7ed31505c5b0dfe52f92a60716d863",
+    "hcu_sglang/environ.py": "577726f4f0161833f68a842e14bdfa7b31f70fbb9078b6fe70576eb25ec44171",
+    "examples/deepseek_v41_epd/env.sh": "89c33c046a557be596d9bacfdabd24f67aae7334f2b79d1d9c3fc79f1822aadb",
+    "examples/deepseek_v41_epd/decode.sh": "6d5d316592c68ce25cc7355046ba4c5f276a7cf5e5b712aa0d932de5de3756f6",
+    "hcu_sglang/layers/attention/debug_flash_mla_adapter.py": "ddca42e22e03421b4e673d61e29f758442b5f66c9229782ab82b70bbe4102dfc"
+  },
+  "dispositions": [
+    {
+      "id": "G1",
+      "behavior": "DSPARK shared target/draft LM-head VP",
+      "targets": [
+        "hcu_sglang/speculative_vp/dspark.py",
+        "hcu_sglang/speculative_vp/dspark_projection.py",
+        "hcu_sglang/speculative_vp/dspark_sampler.py",
+        "hcu_sglang/speculative_vp/config.py",
+        "hcu_sglang/speculative_dspark_worker.py"
+      ],
+      "adaptation": "Adapt pinned native DraftNoise, temperatures, step logits and confidence_raw contract; do not copy obsolete DAS sampling enum ABI. Native proposal reuse remains with official graph runner. VP retains floating and channelwise INT8 heads; rejects FP8 before collectives.",
+      "status": "implemented_cpu_contracts_hcu_pending"
+    },
+    {
+      "id": "G2",
+      "behavior": "Engram extend and target-verify fused hash",
+      "targets": [
+        "hcu_sglang/layers/engram.py"
+      ],
+      "adaptation": "Optional LightOp block ABI; preserve native tuple/history and original fallback.",
+      "status": "implemented_cpu_contracts_hcu_pending"
+    },
+    {
+      "id": "G3",
+      "behavior": "HCU Mega mHC post and next FFN stats",
+      "targets": [
+        "hcu_sglang/models/deepseek/current_v4/execution/hcu_mega_mhc.py",
+        "hcu_sglang/models/deepseek/current_v4/execution/mhc.py",
+        "hcu_sglang/models/deepseek/current_v4/execution/platform_stage.py"
+      ],
+      "adaptation": "BF16 norm, deterministic, invariant, CP and mode guards retained; fused boundary may take priority.",
+      "status": "implemented_cpu_contracts_hcu_pending"
+    },
+    {
+      "id": "G4",
+      "behavior": "Packed CT W4A8 Triton TP-MoE",
+      "targets": [
+        "hcu_sglang/layers/quantization/compressed_w4a8.py",
+        "hcu_sglang/layers/quantization/compressed_w4a8_tp.py",
+        "hcu_sglang/layers/moe/ct_w4a8_triton.py"
+      ],
+      "adaptation": "Only no-A2A and Triton; scheme belongs to layer; reuse native WNA16 loader geometry; unsigned packed INT4 stays packed.",
+      "status": "implemented_cpu_contracts_hcu_pending"
+    },
+    {
+      "id": "G5",
+      "behavior": "Channelwise FP8 WoA Markov LM-head",
+      "targets": [],
+      "adaptation": "Removed standalone FP8 modules, environment key, registrations, main/draft/VP consumers. Preserve pre-existing host FP8 support and KV-cache storage.",
+      "status": "excluded",
+      "former_targets": [
+        "hcu_sglang/layers/quantization/channelwise_fp8.py",
+        "hcu_sglang/layers/quantization/channelwise_fp8_checkpoint.py",
+        "hcu_sglang/models/deepseek/current_v4/attention.py",
+        "hcu_sglang/models/deepseek/current_v4/dspark.py",
+        "hcu_sglang/models/deepseek/current_v4/execution/hip.py",
+        "hcu_sglang/speculative_dspark_worker.py"
+      ],
+      "reason": "User requires W4A8 optimizations only."
+    },
+    {
+      "id": "G6",
+      "behavior": "BF16 G8 WoA token-major output",
+      "targets": [
+        "hcu_sglang/models/deepseek/current_v4/execution/wo_a.py",
+        "hcu_sglang/models/deepseek/current_v4/attention.py",
+        "hcu_sglang/models/deepseek/current_v4/dspark.py"
+      ],
+      "adaptation": "Exact BF16 shapes and decode/verify 2..32 rows; delegates current effective model helper otherwise.",
+      "status": "implemented_cpu_contracts_hcu_pending"
+    },
+    {
+      "id": "G7",
+      "behavior": "BF16 NN cached transpose",
+      "targets": [
+        "hcu_sglang/models/deepseek/current_v4/hcu_backend/bf16_fp32.py",
+        "hcu_sglang/layers/quantization/bf16_nn.py"
+      ],
+      "adaptation": "Bias-free BF16 linear; retain stable address on refresh; cold capture delegates; no quantized weight transpose.",
+      "status": "implemented_cpu_contracts_hcu_pending"
+    }
+  ],
+  "integration_targets": [
+    "hcu_sglang/__init__.py",
+    "hcu_sglang/environ.py",
+    "hcu_sglang/layers/quantization/__init__.py",
+    "hcu_sglang/models/deepseek/current_v4/execution/core.py"
+  ],
+  "script": "examples/deepseek_v41_epd/decode.sh",
+  "validation": {
+    "cpu": [
+      "tests/runtime/dsv41_decode_cpu.py",
+      "tests/runtime/dsv41_decode_optimizations_cpu.py",
+      "tests/runtime/dsv41_epd_cpu.py"
+    ],
+    "pending": [
+      "full official plus adapter plugin load",
+      "HCU vendor ABI and numerical",
+      "graph capture/replay changing inputs and idle ranks",
+      "TP8/DP8/EP8 DSPARK EPD text and image requests",
+      "warm A/B latency throughput memory"
+    ],
+    "results": {
+      "decode_cpu": "18/18 passed after W4A8 scope change",
+      "epd_cpu": "19/19 passed after W4A8 scope change",
+      "new_optimizations_cpu": "13/13 passed; INT8 scale detection, FP8 rejection, native fallback, two-rank Gloo, W4A8 launch",
+      "l0": "passed: 670 Python files, 8 Skills",
+      "compileall": "passed",
+      "bash_syntax": "passed",
+      "whole_suite": "not rerun for this scope change; previous failures preserved in before_w4a8_scope",
+      "guide_ui": "not retried after earlier automatic approval review stopped Computer Use because current browser URL permission could not be verified"
+    }
+  },
+  "implementation_snapshot_sha256": {
+    "examples/deepseek_v41_epd/decode.sh": "271ce01ab00e95eb3b9bc2dc30bc0ba0fbf3ea11f84f44335f270a04451794ff",
+    "examples/deepseek_v41_epd/env.sh": "b3d4643a0a65cc1323c80874ed8ec822f86ca5dfc15734f303a25eb5b9bd4ba1",
+    "hcu_sglang/__init__.py": "f5258adf2e2ad022abeaa8aafd5012d2cc6087067f8b57e91d1e0af8736ac5fa",
+    "hcu_sglang/environ.py": "9b59ea4ae7322999178655feceb12a7ccc6f25cbb895cf5110856ba065273816",
+    "hcu_sglang/layers/engram.py": "5ad96f9a685b014b1c39aa2bfe83c90a8ed7376e0af595374119a9bb59ea9a98",
+    "hcu_sglang/layers/moe/ct_w4a8_triton.py": "ba3c79637cae85ab99c2a955f145f602b4dfc120849b0a854934266dd64e89a3",
+    "hcu_sglang/layers/quantization/__init__.py": "fab4f9ed9d7679a2b59faf13867486f9f2c962f10074f9c7be4bf8bd1655303c",
+    "hcu_sglang/layers/quantization/bf16_nn.py": "f028b61c3660be1eb661a78081fd637c438021a97f0cef0083703c7e53da3a99",
+    "hcu_sglang/layers/quantization/compressed_w4a8.py": "d0384870f44d8fc6c1da097a0210b170e950ffe11252602295793dee2a8e786a",
+    "hcu_sglang/layers/quantization/compressed_w4a8_tp.py": "e24000168c41197281e79fff2fa5d4f231b884ed0450aae841dc4061fddbd7ab",
+    "hcu_sglang/models/deepseek/current_v4/attention.py": "b6a772c9e27ada7000c61f1ec297f3526d11b435a7fff297d92dcad52942929b",
+    "hcu_sglang/models/deepseek/current_v4/dspark.py": "6d5cef1abb66d733b1ea7ee5fe18d3f43f6ed3f4e4e06f457245e0eeb243128d",
+    "hcu_sglang/models/deepseek/current_v4/execution/core.py": "d750c99454d36f5546e5df4d397a1a89248fc72f6058e5f642a9cbdca5e0a4eb",
+    "hcu_sglang/models/deepseek/current_v4/execution/hcu_mega_mhc.py": "d80c28f647d7e2edd56b2e86afa44b0c042b6cc33b38736dff0de059b0bab9b4",
+    "hcu_sglang/models/deepseek/current_v4/execution/mhc.py": "05a736ef72005c22916b89371209481794ecc77fff025a756ab7ffacb15c7389",
+    "hcu_sglang/models/deepseek/current_v4/execution/platform_stage.py": "d15e30ce3fdd8661f04c30c640be101e25467bb347f1f1d7b276e2745bb6eaee",
+    "hcu_sglang/models/deepseek/current_v4/execution/wo_a.py": "232c76f9bd8ba2a0adcc172b06dee34c42b4f2230c2c9d68111e7a00cfb4871d",
+    "hcu_sglang/models/deepseek/current_v4/hcu_backend/bf16_fp32.py": "71f7d8181d9b5bd74b6bb24680da5c7c6bace87e38a14a2fff0a0854e371136a",
+    "hcu_sglang/speculative_dspark_worker.py": "958c3bd941f483954ef005ed82315bc99e136f378124a7fae055a1cd9e7b031b",
+    "hcu_sglang/speculative_vp/config.py": "e8d3c18d868a10c2c816cb9a89a430e43ecc6a5d0aba1f75307f7f5d658676a0",
+    "hcu_sglang/speculative_vp/dspark.py": "ccdda861270b6946a10c12c86c7c2c34501a7dc896465c1ea5648ac79bd09a98",
+    "hcu_sglang/speculative_vp/dspark_projection.py": "7a178eaab0070f33e930686bc2a7e11010718db028bcdd61d5c67d1ab94e5e3a",
+    "hcu_sglang/speculative_vp/dspark_sampler.py": "fc4a7cd87b2c1fe078ea0c2c238dce31ef602023ea0fb6f25567e3fb8880da6b"
+  },
+  "before_w4a8_scope": {
+    "implementation_snapshot_sha256": {
+      "examples/deepseek_v41_epd/decode.sh": "60452d139ed65c137639a045f7b886d22d78eca16b3fc71b9a3c8c82a0c80666",
+      "examples/deepseek_v41_epd/env.sh": "b3d4643a0a65cc1323c80874ed8ec822f86ca5dfc15734f303a25eb5b9bd4ba1",
+      "hcu_sglang/__init__.py": "f5258adf2e2ad022abeaa8aafd5012d2cc6087067f8b57e91d1e0af8736ac5fa",
+      "hcu_sglang/environ.py": "426c14514a4585ef5624150b95f5f81886cce6ebcac30b06353feb190ea4b2c9",
+      "hcu_sglang/layers/engram.py": "5ad96f9a685b014b1c39aa2bfe83c90a8ed7376e0af595374119a9bb59ea9a98",
+      "hcu_sglang/layers/moe/ct_w4a8_triton.py": "ba3c79637cae85ab99c2a955f145f602b4dfc120849b0a854934266dd64e89a3",
+      "hcu_sglang/layers/quantization/__init__.py": "fd4ef73d06a931e8c98de0b28899f22c8c361e32349ef1d0ea3eba0f00189176",
+      "hcu_sglang/layers/quantization/bf16_nn.py": "f028b61c3660be1eb661a78081fd637c438021a97f0cef0083703c7e53da3a99",
+      "hcu_sglang/layers/quantization/channelwise_fp8.py": "ab7ce02b125d06c2ac4089080ecd70546427ec9a9a000b538c91fee4d98a87f3",
+      "hcu_sglang/layers/quantization/channelwise_fp8_checkpoint.py": "a97ab6457ab7822c863861af70b799d215fbb512487fc3c60e4737f7d567fa39",
+      "hcu_sglang/layers/quantization/compressed_w4a8.py": "d0384870f44d8fc6c1da097a0210b170e950ffe11252602295793dee2a8e786a",
+      "hcu_sglang/layers/quantization/compressed_w4a8_tp.py": "e24000168c41197281e79fff2fa5d4f231b884ed0450aae841dc4061fddbd7ab",
+      "hcu_sglang/models/deepseek/current_v4/attention.py": "b82e5a4bc6ac2dcff46a6db578e42c2e30974450554fed3fe071e45c357d7005",
+      "hcu_sglang/models/deepseek/current_v4/dspark.py": "48c5c5e33d511c5ecaafbb8702b152803cdb83edcb70a4966159e899ce0bd9f2",
+      "hcu_sglang/models/deepseek/current_v4/execution/core.py": "78248d524086b8172a89cead32726d32f7a5c3b37f5effb4fa96a46e1de3db93",
+      "hcu_sglang/models/deepseek/current_v4/execution/hcu_mega_mhc.py": "d80c28f647d7e2edd56b2e86afa44b0c042b6cc33b38736dff0de059b0bab9b4",
+      "hcu_sglang/models/deepseek/current_v4/execution/hip.py": "d8229eb7e2476099e882e21402be4d1a61917a1d008e0e27370330d8162cf4a0",
+      "hcu_sglang/models/deepseek/current_v4/execution/mhc.py": "05a736ef72005c22916b89371209481794ecc77fff025a756ab7ffacb15c7389",
+      "hcu_sglang/models/deepseek/current_v4/execution/platform_stage.py": "d15e30ce3fdd8661f04c30c640be101e25467bb347f1f1d7b276e2745bb6eaee",
+      "hcu_sglang/models/deepseek/current_v4/execution/wo_a.py": "232c76f9bd8ba2a0adcc172b06dee34c42b4f2230c2c9d68111e7a00cfb4871d",
+      "hcu_sglang/models/deepseek/current_v4/hcu_backend/bf16_fp32.py": "71f7d8181d9b5bd74b6bb24680da5c7c6bace87e38a14a2fff0a0854e371136a",
+      "hcu_sglang/speculative_dspark_worker.py": "f24626e64e11c0057c2140d41624ce249b4673f5cdba46df0c1020a0496c5f5b",
+      "hcu_sglang/speculative_vp/config.py": "e8d3c18d868a10c2c816cb9a89a430e43ecc6a5d0aba1f75307f7f5d658676a0",
+      "hcu_sglang/speculative_vp/dspark.py": "b38ef81c8a0ebbb51be5defbae1381be4b190a6b1c82efee3ee49ef52158c49c",
+      "hcu_sglang/speculative_vp/dspark_projection.py": "e20a458b0f98407804aab78298318fff759bfbf6868753b22b9df2d1ffff77f8",
+      "hcu_sglang/speculative_vp/dspark_sampler.py": "fc4a7cd87b2c1fe078ea0c2c238dce31ef602023ea0fb6f25567e3fb8880da6b"
+    },
+    "validation_results": {
+      "decode_cpu": "18/18 passed",
+      "epd_cpu": "19/19 passed",
+      "new_optimizations_cpu": "13/13 passed, including two real Gloo ranks",
+      "l0": "passed: 672 Python files, 8 Skills",
+      "compileall": "passed",
+      "bash_syntax": "passed",
+      "unittest_system": "132 tests; 5 failures, 7 errors, 13 skipped",
+      "unittest_cpu_venv": "135 tests; 5 failures, 7 errors, 13 skipped",
+      "full_suite_limits": "Windows symlink privileges, existing JIT/POSIX/path/ledger tool failures, missing full sglang/torch installations",
+      "guide_ui": "blocked by automatic approval review: current browser URL could not be verified as allowed; no screenshots/interaction/narrow viewport acceptance"
+    }
+  },
+  "followup_fixes": [
+    {
+      "id": "mhc-packed-type-lifecycle-20261122",
+      "status": "implemented; CPU lifecycle verified; HCU acceptance pending",
+      "input_log_sha256": "9096826e8d16071962aa192b449c557c0332880d676f6be16fd79ba7f35d854b",
+      "cause": "Local HcSubLayer extension overwritten by the native alias at module EOF",
+      "change": "Explicit HCU-owned HcuHcSubLayer; native shared type identities retained; packed refresh and boundary consumption tested",
+      "before_sha256": {
+        "hcu_sglang/models/deepseek/current_v4/execution/core.py": "d750c99454d36f5546e5df4d397a1a89248fc72f6058e5f642a9cbdca5e0a4eb",
+        "hcu_sglang/models/deepseek/current_v4/execution/mhc.py": "05a736ef72005c22916b89371209481794ecc77fff025a756ab7ffacb15c7389"
+      },
+      "implementation_snapshot_sha256": {
+        "hcu_sglang/models/deepseek/current_v4/execution/core.py": "1df17ad7dde5fb4a8e04016e13e2e6eed3aab6f69cb71654727439b3d8289da0",
+        "hcu_sglang/models/deepseek/current_v4/execution/mhc.py": "ada022fb9a83729f4871072d7a357a4a4a1a3e412f0fbec0e60f8facfd297777",
+        "tests/runtime/dsv41_mhc_lifecycle_cpu.py": "d816ae24d7ea9de96fab80c687c130150dc74d49e896b463e70c8fcd01eb6b90"
+      },
+      "validation": {
+        "before": "5 tests; 8 scenarios fail with missing fn_packed",
+        "after": "5/5 passed",
+        "native_mhc_sha256": "bf2d1eeacaf864f7df1f554bd897834b31b01a76641b0d33684517203d557734",
+        "decode_cpu": "18/18 passed",
+        "epd_cpu": "19/19 passed",
+        "optimization_cpu": "13/13 passed",
+        "limits": "Framework/provider fixtures; no complete host, HCU numerical, Graph, EPD request or performance acceptance"
+      }
+    },
+    {
+      "id": "dspark-vp-participation-and-cp-gaps-20261123",
+      "status": "implemented; static source alignment only; no torch regressions run this round; HCU acceptance pending",
+      "das_source_sha": "ee0cfdbdd553f036c89a3492deddb831493e002e",
+      "official_host_sha": "0e6cc9636264c9dcea0659f42317a4593b426fc0",
+      "cause": "DAS dspark_draft.py VP participation branches (idle-rank join, non-folded full_logits reuse) were not ported; VP8/TP8 reuses the TP pynccl communicator so divergent participation silently corrupts logits",
+      "vp_changes": [
+        "speculative_vp/dspark_proposer.py: AFTER DraftBlockProposer._run_forward records whether the folded graph projected; AROUND run_idle_participation issues the zero-row join otherwise",
+        "speculative_vp/dspark.py: around_compute_base_logits reuses full_logits when the graph already projected; registers both proposer hooks"
+      ],
+      "vp_adaptation": "Source keys on draft_out.can_run_graph; the official run_idle_participation discards it, so the AROUND hook records the runner forward result and restores the instance attribute exactly. Folded, capture and non-VP paths unchanged.",
+      "migrated": {
+        "G8": "draft BF16 main_proj prepack -> speculative_dspark_worker.py; prefill disaggregation mode only",
+        "G9": "CP output in-place interleave + cycle bound -> hcu_backend/hcu_cp_utils.py; CP>1, needs lightop interleave_cp_output_",
+        "G10": "CP local compressor projection + project_packed -> hcu_backend/backend.py, hcu_backend/dsv41_sparse.py; CP>1, 4096-row whole-shard only"
+      },
+      "new_env_keys": [
+        "SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK",
+        "SGLANG_DSV4_CP_OUTPUT_INPLACE",
+        "SGLANG_DSV4_CP_OUTPUT_INPLACE_MAX_CYCLE",
+        "SGLANG_OPT_DSV41_CP_LOCAL_COMPRESSOR_PROJECTION"
+      ],
+      "excluded": {
+        "tail_moe": {
+          "keys": [
+            "SGLANG_HCU_DSV41_TAIL_MOE_LOW_LATENCY",
+            "SGLANG_HCU_DSV41_TAIL_MOE_CUDA_GRAPH"
+          ],
+          "reason": "Official has no deepep_tail_max_tokens forward-context field, no HcuDSV41TailGraphRunner, and no caller of quant_method.get_deepep_mode(); a partial port would be dead code",
+          "unblock": "Port the forward-context field, the dispatcher tail branch and the tail graph runner together, then accept on chunked prefill with --enable-decoder-swa-bounded-replay"
+        },
+        "prefill_topk_kv_workspace": "SGLANG_DSV41_PREFILL_TOPK_KV_WORKSPACE is prefill scope, out of this decode round"
+      },
+      "script_changes": {
+        "decode.sh": "restored SGLANG_OPT_SWIGLU_CLAMP_FUSION=false, SGLANG_USE_LIGHTOP_GROUP_FP8_QUANT=1, SGLANG_USE_DPSKV4_LIGHTOP_RMSNORM=1 as overridable; dropped deprecated SGLANG_DSPARK_FAST_SAMPLING; added explicit SGLANG_DSPARK_USE_GREEDY_DRAFT=0",
+        "prefill.sh": "BF16_MAIN_PROJ_PREPACK made overridable; two CP keys added defaulting to 0 until the lightop symbol is verified"
+      },
+      "scope_note": "G8/G9/G10 are prefill or CP>1 scope. The EPD D role is DP8/EP8 with CP1 and does not take these paths; they must not be recorded as decode-path gains.",
+      "implementation_snapshot_sha256": {
+        "hcu_sglang/speculative_vp/dspark.py": "45cc828ee28e2ef6100e49e405173d1857d826a251a8890d4cea8e196bb219b9",
+        "hcu_sglang/speculative_vp/dspark_proposer.py": "5801f06344beeba536bd1d3fb5ccc79458fe1a7900e5528a0dd0af0ffd8e58c2",
+        "hcu_sglang/speculative_dspark_worker.py": "174d6cc82ff6fac7b81cfc504078b8bce9d59585b15703128284a7b09a614e44",
+        "hcu_sglang/environ.py": "d67e573d76ff59308444cf9326cb3d1a81e53789b72d668018a63976d6f38dfa",
+        "hcu_sglang/models/deepseek/current_v4/hcu_backend/hcu_cp_utils.py": "f8a7c5a449be9209472f4c7d26d4818eb15f7c9a558c86818c34f44bee8575ca",
+        "hcu_sglang/models/deepseek/current_v4/hcu_backend/dsv41_sparse.py": "a9413092eb343971404e9e18d02a2945043b4bf870b52fc9f5acebcfddceee9e",
+        "hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py": "2754c090e0205a002932cf830abfb6d160a0250610ebba5a3d7ff60135fe8acb",
+        "examples/deepseek_v41_epd/decode.sh": "3e8cff33f2916864404a820820672027a49314f89539804e2325e90ee9f6e25d",
+        "examples/deepseek_v41_epd/prefill.sh": "36ef8abf5232a08f07cb306f71891d53760e44b936720567d8a93eff1fb5871c"
+      },
+      "validation": {
+        "compileall": "passed for the 7 changed Python files",
+        "bash_syntax": "passed for decode.sh and prefill.sh",
+        "l0": "passed: 673 Python files, 8 Skills",
+        "runtime_cpu": "not run: no torch-capable interpreter in this session; no new regressions added this round at user request",
+        "pending": [
+          "real idle-rank VP collectives",
+          "graph capture/replay",
+          "TP8/DP8/EP8 DSPARK EPD generation",
+          "acceptance-rate A/B",
+          "lightop interleave_cp_output_ symbol",
+          "prepack device numerics"
+        ]
+      }
+    }
+  ]
+}

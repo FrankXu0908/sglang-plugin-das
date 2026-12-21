@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+import os
 from typing import Optional
 
 import torch
@@ -58,6 +59,97 @@ def _w8a8_smooth_asm_supported(device: torch.device) -> bool:
     return bool(arch) and arch not in _W8A8_SMOOTH_ASM_UNSUPPORTED_ARCHS
 
 
+@functools.lru_cache(maxsize=1)
+def _lightop_triton_int8_mm():
+    """lightop's Triton INT8 GEMM, or None when the installed lightop does not
+    ship it.
+
+    It is the kernel lightop's own `triton_scaled_mm` falls back to whenever its
+    dispatcher declines a shape (`lightop._lmslim_native.layers.gemm.int8_utils`).
+    """
+    try:
+        from lightop._lmslim_native.layers.gemm.int8_utils import matmul_int8
+    except Exception:
+        return None
+    return matmul_int8
+
+@functools.lru_cache(maxsize=8)
+def _dsv41_prefill_arch(device: torch.device) -> tuple[str, int]:
+    props = torch.cuda.get_device_properties(device)
+    return props.gcnArchName.split(":", 1)[0], props.multi_processor_count
+
+
+def _dsv41_prefill_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias, best_config):
+    if (
+        bias is not None or out_dtype != torch.bfloat16
+        or a.ndim != 2 or b.ndim != 2
+        or a.dtype != torch.int8 or b.dtype != torch.int8
+        or not a.is_cuda or b.device != a.device
+        or not a.is_contiguous()
+        or os.getenv("LIGHTOP_GEMM_W8A8_SMOOTH", "1") != "1"
+        or not os.getenv("HIPBLASLT_TENSILE_LIBPATH")
+    ):
+        return None
+
+    try:
+        from lightop import gemmopt
+        from lightop._lmslim_native.quantize import quant_ops as lightop_quant
+    except ImportError:
+        return None
+
+    if not getattr(lightop_quant, "use_lightop", False):
+        return None
+
+    m, k = a.shape
+    n = b.shape[1]
+    channelwise_shape = (m, k, n) == (4096, 1280, 32768)
+    if (
+        not channelwise_shape
+        and (m, k, n) not in getattr(gemmopt, "_W8A8_SMOOTH_GFX936_CACHED_ALGOS", ())
+    ):
+        return None
+    if (
+        b.shape[0] != k or b.stride() != (1, k)
+        or scale_a.shape != (m, 1) or scale_b.shape != (n, 1)
+        or scale_a.dtype != torch.float32 or scale_b.dtype != torch.float32
+        or scale_a.device != a.device or scale_b.device != a.device
+        or not scale_a.is_contiguous() or not scale_b.is_contiguous()
+    ):
+        return None
+
+    arch = _dsv41_prefill_arch(a.device)
+    if arch != ("gfx936", 80) and not (
+        arch == ("gfx938", 64) and channelwise_shape and best_config is None
+    ):
+        return None
+    with torch.cuda.device(a.device):
+        if channelwise_shape:
+            channelwise = getattr(lightop_quant, "hipblaslt_w8a8_channelwise_gemm", None)
+            if channelwise is not None:
+                ok, output = channelwise(
+                    a, b.t(), scale_a, scale_b, m, n, k, "NT", out_dtype
+                )
+                if ok:
+                    return output.view(m, n)
+            if arch == ("gfx938", 64):
+                return None
+        if m <= 16:
+            warps, nperblock, kperwarp, splitk, use_n_warps, tuned = (
+                gemmopt.w8a8_smooth_quant_config(m, n, k)
+            )
+            if tuned:
+                return gemmopt.op.gemm_w8_a8_smooth_colmajor(
+                    a, b, scale_a, scale_b, bias, out_dtype,
+                    warps, nperblock, kperwarp, splitk, use_n_warps,
+                )
+        elif not gemmopt.isNOt_exist_co_dir():
+            tuned, slide = gemmopt.w8a8_smooth_asm_config(m, n, k)
+            return gemmopt.op.gemm_w8a8_smooth_asm(
+                a, b, scale_a, scale_b, bias, out_dtype, m, n, k, tuned, slide
+            )
+        return lightop_quant.matmul_int8(a, scale_a, b, scale_b, out_dtype, best_config)
+
+
 def triton_scaled_mm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -66,6 +158,8 @@ def triton_scaled_mm(
     out_dtype: torch.dtype,
     bias: Optional[torch.Tensor] = None,
     best_config: Optional[list] = None,
+    *,
+    dsv41_prefill: bool = False,
 ) -> torch.Tensor:
     if a.dim() == 2 and b.dim() == 2 and a.shape[0] == 0 and a.shape[1] == b.shape[0]:
         return torch.empty((0, b.shape[1]), device=a.device, dtype=out_dtype)
@@ -118,6 +212,39 @@ def triton_scaled_mm(
                 )
             except Exception:
                 pass
+
+    if dsv41_prefill:
+        output = _dsv41_prefill_scaled_mm(
+            a, b, scale_a, scale_b, out_dtype, bias, best_config
+        )
+        if output is not None:
+            return output
+
+    # For a batch wider than 16 tokens lightop's dispatcher hands the product to
+    # the same smooth ASM kernel whatever K is (lightop gemmopt.gemm_w8a8_smooth,
+    # its m > 16 branch). The kernel is wrong there whenever K does not make
+    # complete 256-wide tiles, over a range of batch widths that depends on N:
+    # in CI image sglang:1.0.0-...-20261218-2204 (lightop 0.6.0), at N = 4096
+    # and K = 192 a batch of 17..32 tokens comes back not finite; N = 2048 goes
+    # wrong up to 64 tokens, N = 1024 up to 128, and K = 384 (one tile and a
+    # half) is wrong up to N = 2048. Hy3 at TP8 meets the first case on every
+    # request of 17..32 tokens -- the shared expert's down projection is
+    # K = 192 (1536 / 8) -- and answers with garbage. So hold the dispatcher to
+    # the rule of the plugin's own call above, complete K tiles, and give the
+    # rest the Triton kernel lightop itself falls back to. Batches of at most 16
+    # tokens never reach the ASM kernel and keep their way.
+    triton_int8_mm = _lightop_triton_int8_mm() if _is_hcu else None
+    if (
+        triton_int8_mm is not None
+        and a.dim() == 2
+        and b.dim() == 2
+        and a.shape[0] > 16
+        and b.shape[0] % 256 != 0
+    ):
+        out = triton_int8_mm(a, scale_a, b, scale_b, out_dtype, best_config)
+        if bias is not None:
+            out += bias
+        return out
 
     return quant_ops.triton_scaled_mm(
         a, b, scale_a, scale_b, out_dtype, bias, best_config

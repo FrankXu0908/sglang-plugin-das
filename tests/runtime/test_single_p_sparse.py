@@ -1,7 +1,7 @@
 import ast
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -17,6 +17,93 @@ def isolated_backend_method(name, namespace):
                 if isinstance(n, ast.FunctionDef) and n.name == name)
     exec(compile(ast.Module(body=[func], type_ignores=[]), str(backend), "exec"), namespace)
     return namespace[name]
+
+
+@pytest.fixture
+def mqa_budget(monkeypatch):
+    from hcu_sglang.models.deepseek.current_v4.hcu_backend import mqa_logits_utils as budget
+
+    monkeypatch.delenv("SGLANG_DSV41_PAGED_MQA_LOGITS_FREE_MEM_FRACTION", raising=False)
+    monkeypatch.setattr(budget, "get_schedule", lambda: SimpleNamespace(mem_fraction_static=0.8))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    budget._dsv41_mqa_logits_budget_bytes.cache_clear()
+    yield budget
+    budget._dsv41_mqa_logits_budget_bytes.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "role, split, v41, mode, override, expected",
+    [
+        ("prefill", True, True, "extend", None, 873),
+        ("prefill", True, True, "extend", "0.05", 436),
+        ("prefill", False, True, "extend", None, None),
+        ("prefill", False, True, "extend", "0.05", 436),
+        ("prefill", True, False, "extend", None, None),
+        ("null", True, True, "extend", None, None),
+        ("decode", True, True, "extend", "0.05", None),
+        ("prefill", True, True, "verify", "0.05", None),
+    ],
+)
+def test_dense_mqa_row_dispatch(mqa_budget, monkeypatch, role, split, v41, mode, override, expected):
+    if override is not None:
+        monkeypatch.setenv("SGLANG_DSV41_PAGED_MQA_LOGITS_FREE_MEM_FRACTION", override)
+    memory = Mock(return_value=(32 << 30, 144 << 30))
+    monkeypatch.setattr(mqa_budget, "mqa_logits_free_mem_bytes", memory)
+    rows, width = 4096, 884736
+    x = torch.zeros(rows, 1)
+    pos = torch.arange(rows)
+    q_lens = torch.tensor([rows])
+    core = SimpleNamespace(sparse_page_indices=lambda _: pos.clone(), sparse_raw_indices=lambda _: None)
+    dense = SimpleNamespace(k_slots=pos, ks=pos, ke=pos, compress_lens=pos)
+    metadata = SimpleNamespace(core_metadata=core, low_ratio_query_lens=q_lens, low_ratio_dense_metadata={1: dense})
+    pool = SimpleNamespace(get_low_ratio_index_k_fp4=lambda *a, **kw: (x, x))
+    chunked = Mock()
+    owner = SimpleNamespace(
+        token_to_kv_pool=pool, forward_metadata=metadata, is_dsv41=v41,
+        fuse_indexer_q_prep=True, native_int8_indexer=False, _dense_mqa_workspace=None,
+        _hcu_prefill_candidate_blocks=lambda *args: None, _low_ratio_index_topk_chunked=chunked,
+    )
+    indexer = SimpleNamespace(uses_candidates=False, queries=lambda *a, **kw: x, head_weights=lambda x: x)
+    layer = SimpleNamespace(indexer=indexer, compress_ratio=1, layer_id=20, freqs_cis=None)
+    batch = SimpleNamespace(seq_lens_cpu=[width], forward_mode=mode)
+    full = Mock(side_effect=AssertionError("full logits"))
+    execute = isolated_backend_method("_low_ratio_index_topk_dense", dict(
+        torch=torch, _is_hcu=True, DSV4Metadata=SimpleNamespace, _as_int_list=list,
+        ForwardMode=SimpleNamespace(EXTEND="extend"), ceil_align=lambda n, a: (n+a-1)//a*a,
+        is_cp_cache_layer_split_deepseek_v4_pool=lambda p: p is pool and split,
+        get_disagg=lambda: SimpleNamespace(disaggregation_mode=role), _hcu_dense_fp4_mqa_logits=full,
+    ))
+    fp4 = "hcu_sglang.models.deepseek.current_v4.hcu_backend.fp4_indexer"
+    with patch.dict("sys.modules", {fp4: SimpleNamespace(quantize_fp4_indexer_tensor=None)}):
+        if expected is None:
+            with pytest.raises(AssertionError, match="full logits"):
+                execute(owner, layer, x, x, pos, batch, q_lens, [rows])
+            chunked.assert_not_called()
+            memory.assert_not_called()
+        else:
+            execute(owner, layer, x, x, pos, batch, q_lens, [rows])
+            full.assert_not_called()
+            chunked.assert_called_once()
+            assert chunked.call_args.args[-1] == expected
+            assert chunked.call_args.args[8] == [width]
+            memory.assert_called_once()
+
+
+def test_mqa_default_respects_capture_small_inputs_and_workspace(mqa_budget, monkeypatch):
+    memory = Mock(return_value=(1 << 30, 144 << 30))
+    monkeypatch.setattr(mqa_budget, "mqa_logits_free_mem_bytes", memory)
+    chunk = mqa_budget.dsv41_mqa_logits_rows_per_chunk
+    args = dict(num_rows=4096, num_cols=884736, device_index=0)
+    assert chunk(**args) is None
+    assert chunk(**dict(args, num_rows=1), default_fraction=0.10) is None
+    with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
+        assert chunk(**args, default_fraction=0.10) is None
+    memory.assert_not_called()
+    assert chunk(**args, default_fraction=0.10) == 30
+    assert chunk(**args, default_fraction=0.10, reusable_workspace_bytes=1 << 30) == 60
+    monkeypatch.setenv("SGLANG_DSV41_PAGED_MQA_LOGITS_FREE_MEM_FRACTION", "nan")
+    with pytest.raises(ValueError, match="SGLANG_DSV41_PAGED_MQA_LOGITS_FREE_MEM_FRACTION"):
+        chunk(**args, default_fraction=0.10)
 
 
 def test_cross_request_budget_keeps_geometry():
@@ -47,7 +134,7 @@ def test_cross_request_budget_keeps_geometry():
     blocks = [torch.zeros(n, 1, dtype=torch.int32) for n in rows]
     pages = torch.full((10, 1), -1, dtype=torch.int32)
     raw = torch.full_like(pages, -1)
-    with patch("lightop.attention.dsv41_ragged_topk_postprocess", side_effect=postprocess):
+    with patch.dict("sys.modules", {"lightop.attention": SimpleNamespace(dsv41_ragged_topk_postprocess=postprocess)}):
         execute(owner, indexer, qs, None, qs, ks, ks + 1, ks * 0 + 1,
                              slots, lens, rows, pages, raw, blocks, 4)
     assert calls == [[3, 1], [3]]

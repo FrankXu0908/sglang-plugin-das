@@ -14,6 +14,12 @@ def register_hooks():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from hcu_sglang.layers.moe import topk_source as T, hash_topk_source as H
+    for name in ("forward_hcu_mega_gate", "_hcu_mega_gate_routing_supported", "record_mega_gate_output"):
+        previous = getattr(T.N.TopK, name, None)
+        implementation = getattr(T.TopK, name)
+        if previous is not None and previous is not implementation:
+            raise RuntimeError(f"TopK.{name} already exists; re-review the routing contract")
+        setattr(T.N.TopK, name, implementation)
     targets = [
         ("sglang.srt.layers.moe.topk.fused_topk", T.fused_topk),
         ("sglang.srt.layers.moe.topk.grouped_topk_gpu", T.grouped_topk_gpu),

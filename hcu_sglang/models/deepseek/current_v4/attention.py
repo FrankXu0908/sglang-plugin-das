@@ -13,6 +13,7 @@ from hcu_sglang.mem_cache.cp_cache_layer_split.deepseek_v4_helpers import (
     maybe_prefetch_cp_kv_swa, maybe_wait_cp_kv_swa_prefetch,
 )
 from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from hcu_sglang.models.deepseek.current_v4.replay_scope import bcg_tail_kv_store, in_replay_tail_graph
 
 # Reuse the pinned official operators/value types rather than importing a fork.
@@ -20,6 +21,8 @@ from hcu_sglang.models.deepseek.current_v4.replay_scope import bcg_tail_kv_store
 globals().update({name:value for name,value in vars(upstream).items()
                   if not name.startswith('__')})
 _is_hcu = is_hcu()
+if _is_hcu:
+    from hcu_sglang.models.deepseek.current_v4.execution import hip as _hip
 _use_aiter = _use_aiter and not _is_hcu
 if _is_hcu:
     _is_cuda = False
@@ -321,6 +324,8 @@ class MqaAttentionBase(nn.Module):
             prefix=add_prefix("wo_b", prefix),
             parallel_group="attn_tp",
         )
+        self.fuse_int8_small_ops = False
+        self.fuse_wo_b_int8 = False
         if _is_hip or _is_hcu:
             _hip.init_wo_small_op_fusion(self)
 
@@ -348,9 +353,18 @@ class MqaAttentionBase(nn.Module):
                 else 0
             )
         )
+        rope_cache_len = config.max_position_embeddings
+        if _is_hcu:
+            from sglang.srt.runtime_context import get_spec, max_speculative_num_draft_tokens
+
+            if get_spec().speculative_algorithm == "DSPARK":
+                speculative_width = max_speculative_num_draft_tokens()
+                if speculative_width is None or speculative_width <= 0:
+                    raise ValueError("DSPARK RoPE requires a resolved positive draft width")
+                rope_cache_len += 2 * int(speculative_width)
         self.rope_kwargs = dict(
             dim=self.qk_rope_head_dim,
-            seqlen=config.max_position_embeddings,
+            seqlen=rope_cache_len,
             original_seq_len=original_seq_len,
             base=self.rope_base,
             factor=scaling.get("factor", 1.0),
@@ -359,7 +373,7 @@ class MqaAttentionBase(nn.Module):
         )
         if torch.empty(0).is_meta:
             freqs_cis = torch.empty(
-                (config.max_position_embeddings, self.qk_rope_head_dim // 2),
+                (rope_cache_len, self.qk_rope_head_dim // 2),
                 dtype=torch.complex64, device="meta",
             )
         else:
@@ -1653,7 +1667,17 @@ class MQALayer(MqaAttentionBase):
                     if tail is not None
                     else forward_batch.positions[: kv.shape[0]]
                 )
-                get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
+                pool = get_token_to_kv_pool()
+                window_store = {}
+                if (is_cp_cache_layer_split_deepseek_v4_pool(pool)
+                        and pool.request_window is not None
+                        and not pool.is_bf16_attention_kv_cache and not pool.uniform_fp8
+                        and not get_is_capture_mode() and not torch.cuda.is_current_stream_capturing()
+                        and min(tail.extend_seq_lens_cpu if tail is not None else
+                                forward_batch.extend_seq_lens_cpu, default=0) >= pool.cp_size):
+                    prefix = forward_batch.extend_prefix_lens_cpu
+                    window_store["replicated_cold"] = tail is None and prefix is not None and not any(prefix)
+                pool.set_swa_key_buffer_radix_fused_norm_rope(
                     layer_id=self.layer_id,
                     swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
                     kv=kv,
@@ -1661,6 +1685,7 @@ class MQALayer(MqaAttentionBase):
                     eps=self.eps,
                     freqs_cis=self.freqs_cis,
                     positions=global_positions,
+                    **window_store,
                 )
                 kv = None
             elif in_replay_tail_graph():
@@ -2145,6 +2170,12 @@ class MQALayer(MqaAttentionBase):
                     self.n_local_groups,
                     self.qk_rope_head_dim,
                 )
+            input_quant_args = None
+            if self.fuse_int8_small_ops and inv_rope is None and not fuse_rope_wo_a:
+                input_quant_args = channelwise_int8.rope_grouped_input(
+                    o, self.freqs_cis, positions, self.n_local_groups,
+                    self.o_lora_rank, self.qk_rope_head_dim,
+                )
             if _is_npu:
                 cos4, sin4 = self._get_npu_rope_position_cache(
                     forward_batch, positions, o.dtype, inverse=True
@@ -2156,9 +2187,8 @@ class MQALayer(MqaAttentionBase):
                     sin4,
                     qk_nope_dim=self.qk_nope_head_dim,
                 )
-            elif fp8_input_quant_args is not None:
-                pass
-            elif inv_rope is None and not fuse_rope_wo_a:
+            elif inv_rope is None and not fuse_rope_wo_a and fp8_input_quant_args is None and input_quant_args is None:
+                # The fused path folds this in; it must not run twice.
                 fused_rope_inplace(
                     o[..., -self.qk_rope_head_dim :],
                     None,
@@ -2180,7 +2210,10 @@ class MQALayer(MqaAttentionBase):
                 )
             elif self.wo_a_int8:
                 o = channelwise_int8.grouped(
-                    o, self.wo_a, self.n_local_groups, self.o_lora_rank
+                    o, self.wo_a, self.n_local_groups, self.o_lora_rank,
+                    input_quant_args=input_quant_args,
+                    quantize_output=(self.fuse_wo_b_int8 and o.dtype == torch.bfloat16
+                                     and not get_forward().sp_active),
                 )
             elif fuse_rope_wo_a:
                 wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
@@ -2260,7 +2293,8 @@ class MQALayer(MqaAttentionBase):
                         wo_a = wo_a_weight.view(
                             self.n_local_groups, self.o_lora_rank, -1
                         )
-                        o = _apply_wo_a_bf16_matmul(
+                        from .execution.wo_a import apply_wo_a_bf16_matmul
+                        o = apply_wo_a_bf16_matmul(
                             o,
                             wo_a,
                             is_decode=forward_batch.forward_mode.is_decode(),

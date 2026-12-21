@@ -6,6 +6,23 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import find_loaded
 from hcu_sglang.utils.detection import is_hcu
 
 
+def select_engram(config, default):
+    if not is_hcu() or config.model_type != "deepseek_v41":
+        return default
+    from sglang.srt.layers import engram
+
+    if not hasattr(engram, "resolve_engram_config"):
+        return default
+    q = engram._quant_config_to_dict(getattr(config, "quantization_config", None)) or {}
+    if q.get("engram_embed_quant") != "int4":
+        return default
+    if (q.get("engram_embed_block_size"), q.get("engram_embed_scale_dtype")) != (32, "bf16"):
+        raise ValueError("Expected INT4 Engram with block_size=32 and BF16 scale")
+    from .engram_int4 import Int4Engram
+
+    return Int4Engram
+
+
 @cache
 def _host_pointer_runtime():
     path = find_loaded_library("libgalaxyhip") or find_loaded_library("libamdhip64")

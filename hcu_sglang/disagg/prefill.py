@@ -32,6 +32,7 @@ import numpy as np
 import torch
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
+from hcu_sglang.disagg.protocol import StateType as HCUStateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
     is_health_check_req,
@@ -93,7 +94,7 @@ from hcu_sglang.mem_cache.common import (
     release_kv_cache,
     suffix_page_indices,
 )
-from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool
+from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool, uses_draft_swa_ring
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.req_time_stats import set_schedule_time_batch
@@ -455,9 +456,25 @@ class PrefillBootstrapQueue:
         )
         layer_shard_rank = getattr(self.token_to_kv_pool, "layer_shard_rank", None)
         layer_shard_size = getattr(self.token_to_kv_pool, "layer_shard_size", 1)
+        cp_cache_layer_split = getattr(
+            self.token_to_kv_pool, "requires_descriptor_matched_transfer", False
+        )
+        needs_dsv41_draft_swa = (
+            cp_cache_layer_split
+            and isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool)
+            and getattr(self.scheduler.model_config.hf_text_config, "model_type", None)
+            == "deepseek_v41"
+            and str(self.scheduler.server_args.speculative_algorithm).upper() == "DSPARK"
+        )
         transfer_draft_cache = (
-            self.pp_size <= 1 or self.pp_rank == self.pp_size - 1
-        ) and (not layer_shard_enabled or layer_shard_rank == layer_shard_size - 1)
+            (self.pp_size <= 1 or self.pp_rank == self.pp_size - 1)
+            and (not layer_shard_enabled or layer_shard_rank == layer_shard_size - 1)
+            and (
+                not cp_cache_layer_split
+                or needs_dsv41_draft_swa
+                or self.token_to_kv_pool.cp_rank == self.token_to_kv_pool.cp_size - 1
+            )
+        )
         kv_args.prefill_start_layer = (
             getattr(
                 self.token_to_kv_pool,
@@ -1565,6 +1582,40 @@ class SchedulerDisaggregationPrefillMixin:
                 self._yield_gil_if_needed()
                 continue
             bootstrapped_reqs = self._admit_prefill_bootstrapped_reqs()
+            if (
+                globals().get("_is_hcu", False)
+                and not self._engine_paused
+                and len(self.result_queue) < 2
+                and self.waiting_queue
+                and not self.running_batch.reqs
+                and (
+                    self.disagg_prefill_bootstrap_queue.queue
+                    or received_inputs
+                    or bootstrapped_reqs
+                )
+            ):
+                target_tokens = self.chunked_prefill_size or self.max_prefill_tokens
+                idle_polls = 0
+                for _ in range(20):
+                    if sum(len(r.origin_input_ids) for r in self.waiting_queue) >= target_tokens:
+                        break
+                    time.sleep(0.001)
+                    extra_in = self.ingest_requests(
+                        stop_at_pause=waiting_for_batch_result
+                    )
+                    if self._engine_paused:
+                        break
+                    if extra_in:
+                        received_inputs = True
+                    extra_boot = self._admit_prefill_bootstrapped_reqs()
+                    if extra_boot:
+                        bootstrapped_reqs = bootstrapped_reqs + extra_boot
+                    if extra_in or extra_boot or self.disagg_prefill_bootstrap_queue.queue:
+                        idle_polls = 0
+                    else:
+                        idle_polls += 1
+                        if idle_polls >= 5:
+                            break
             # Resume batch creation on completion, new/ready requests, or an idle step.
             if not waiting_for_batch_result or received_inputs or bootstrapped_reqs:
                 skip_batch_creation = False
@@ -1622,6 +1673,15 @@ class SchedulerDisaggregationPrefillMixin:
                         continue
                 # Process the oldest batch result.
                 oldest_batch, oldest_batch_result = self.result_queue.popleft()
+                if self.disagg_prefill_inflight_queue and _is_hcu:
+                    parallel = get_parallel()
+                    if (parallel.pp_size == 1 and parallel.attn_dp_size == 1
+                            and parallel.attn_cp_size == self.tp_size > 1
+                            and get_disagg().disaggregation_transfer_backend == "mooncake"):
+                        from hcu_sglang.disagg.prefill_drain import poll_transfers_during_copy
+                        poll_transfers_during_copy(
+                            self, oldest_batch_result, batch_result_completion_status
+                        )
                 self.process_batch_result(oldest_batch, oldest_batch_result)
             elif batch is None and not self.last_batch:
                 # When the server is idle, do self-check and re-init some states
@@ -3005,7 +3065,7 @@ class SchedulerDisaggregationPrefillMixin:
                 )
                 window_start = max(req.disagg_decode_prefix_len, seq_len - window_size)
                 window_start = (window_start // page_size) * page_size
-                if request_window is not None:
+                if request_window is not None and uses_draft_swa_ring():
                     return request_window.page_indices(
                         int(req.kv.req_pool_idx), window_start, seq_len
                     )
@@ -3099,6 +3159,7 @@ class SchedulerDisaggregationPrefillMixin:
                     StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
                     StateType.SWA_RING: _swa_ring_payload,
                     StateType.DSV4_REQUEST_STATE: _request_state_payload,
+                    HCUStateType.DSV41_SWA_WINDOW: _request_row_payload,
                     StateType.REQUEST_ROW: _request_row_payload,
                     StateType.BLOCK_SCALE: _full_kv_pages_payload,
                     StateType.BLOCK_SCALE_SWA: _swa_payload,

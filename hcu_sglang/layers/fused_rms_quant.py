@@ -12,9 +12,37 @@ import torch
 
 
 class Int8PerTokenInput(msgspec.Struct, frozen=True):
-    x: torch.Tensor
+    """A ColumnParallelLinear input prequantized by a fused RMSNorm: the linear
+    unpacks it into ``(x, input_quant_args=(q, scale))``."""
+
+    x: torch.Tensor  # normalized [M, K] bf16/fp16; sets the GEMM output dtype
+    q: torch.Tensor  # [M, K] int8
+    scale: torch.Tensor  # [M, 1] fp32, per token
+
+
+class Int8QuantizedInput(msgspec.Struct, frozen=True):
+    """Contiguous GPU [M,K] INT8 activations with no floating carrier."""
+
     q: torch.Tensor
     scale: torch.Tensor
+    orig_dtype: torch.dtype
+
+    def unpack(self):
+        # Produced by LightOp and consumed only by an opted-in linear.
+        return self.q, self.scale, self.orig_dtype
+
+
+def supports_int8_quantized_input(linear) -> bool:
+    """Whether an opted-in linear consumes INT8 without a floating carrier."""
+    return bool(
+        getattr(linear.quant_method, "supports_prequantized_input", False)
+        and (
+            getattr(linear.quant_method, "supports_int8_quantized_input", False)
+            or getattr(
+                getattr(linear, "scheme", None), "supports_int8_quantized_input", False
+            )
+        )
+    )
 
 
 @lru_cache(maxsize=1)
@@ -34,6 +62,19 @@ def is_lightop_sglang_rms_quant_available() -> bool:
     )
 
 
+@lru_cache(maxsize=1)
+def is_lightop_rms_fp8_quant_available() -> bool:
+    """Return whether LightOp's RMSNorm + per-token FP8 quant can run on this host."""
+
+    if torch.version.hip is None:
+        return False
+    try:
+        from lightop import norm
+    except Exception:
+        return False
+    return hasattr(norm, "rms_norm_per_token_fp8_quant")
+
+
 def supports_fused_rms_quant_input(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -49,29 +90,6 @@ def supports_fused_rms_quant_input(
 
     return is_lightop_sglang_rms_quant_available() and _is_narrow_rms_quant_input(
         input, weight, residual
-    )
-
-
-@lru_cache(maxsize=1)
-def is_lightop_rms_fp8_quant_available() -> bool:
-    if torch.version.hip is None:
-        return False
-    try:
-        from lightop import norm
-    except Exception:
-        return False
-    return hasattr(norm, "rms_norm_per_token_fp8_quant")
-
-
-def supports_int8_quantized_input(linear) -> bool:
-    return bool(
-        getattr(linear.quant_method, "supports_prequantized_input", False)
-        and (
-            getattr(linear.quant_method, "supports_int8_quantized_input", False)
-            or getattr(
-                getattr(linear, "scheme", None), "supports_int8_quantized_input", False
-            )
-        )
     )
 
 
@@ -161,6 +179,78 @@ def fused_rms_norm_per_token_quant(
         residual=residual,
         update_input=update_input,
     )
+
+
+def linear_takes_fp8_operand(linear) -> bool:
+    """Whether linear consumes LightOp's per-token ``(fp8, scale, orig_dtype)`` input
+    as is (the HCU channelwise W8A8-FP8 scheme)."""
+    return linear is not None and bool(
+        getattr(
+            getattr(linear, "scheme", None), "supports_fp8_prequantized_input", False
+        )
+    )
+
+
+def rms_norm_fp8_operand(
+    x: torch.Tensor, norm
+) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.dtype]]:
+    """RMSNorm ``x`` in place and quantize it to per-token FP8 in one LightOp launch,
+    as the ``(fp8, scale, orig_dtype)`` input a ``linear_takes_fp8_operand`` linear
+    reads; None, with ``x`` untouched, outside the narrow layout the INT8 sibling
+    accepts."""
+    if not (
+        is_lightop_rms_fp8_quant_available()
+        and _is_narrow_rms_quant_input(x, norm.weight)
+    ):
+        return None
+    from lightop.norm import rms_norm_per_token_fp8_quant
+
+    q, scale = rms_norm_per_token_fp8_quant(
+        x,
+        norm.weight,
+        epsilon=norm.variance_epsilon,
+        fp8type=0,
+        residual=None,
+        update_input=True,
+    )
+    return q, scale, x.dtype
+
+
+def opt_into_int8_operand(linear, *, quantized_only=False) -> bool:
+    """Opt linear into a per-token INT8 ``input_quant_args`` pair (W8A8-INT8,
+    SlimQuant W4A8) and return whether it now takes one."""
+    method = getattr(linear, "quant_method", None)
+    scheme = getattr(linear, "scheme", None)
+    enable = getattr(method, "enable_prequantized_input", None)
+    if callable(enable):
+        return bool(enable(linear) and (not quantized_only or supports_int8_quantized_input(linear)))
+
+    from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import CompressedTensorsW8A8Int8
+
+    if method is not None and isinstance(scheme, CompressedTensorsW8A8Int8):
+        if scheme.strategy != "channel" or scheme.is_static_input_scheme or not scheme.input_symmetric:
+            return False
+        method.supports_prequantized_input = True
+        scheme.supports_prequantized_input = True
+        scheme.supports_int8_quantized_input = True
+    return bool(
+        getattr(method, "supports_prequantized_input", False)
+        and (not quantized_only or supports_int8_quantized_input(linear))
+    )
+
+
+def rms_norm_int8_operand(x: torch.Tensor, norm) -> Optional[Int8PerTokenInput]:
+    """RMSNorm ``x`` in place and quantize it to per-token INT8 in one LightOp
+    launch; None, with ``x`` untouched, outside the narrow layout the op accepts."""
+    if not supports_fused_rms_quant_input(x, norm.weight):
+        return None
+    q, scale = fused_rms_norm_per_token_quant(
+        input=x,
+        rms_weight=norm.weight,
+        epsilon=norm.variance_epsilon,
+        update_input=True,
+    )
+    return Int8PerTokenInput(x=x, q=q, scale=scale)
 
 
 @lru_cache(maxsize=1)
@@ -293,69 +383,19 @@ def dsv41_qnorm_fp8_operand(q, norm, use_strided):
     return normalized, (codes, scales, q.dtype)
 
 
-def linear_takes_fp8_operand(linear) -> bool:
-    return linear is not None and bool(
-        getattr(
-            getattr(linear, "scheme", None), "supports_fp8_prequantized_input", False
-        )
-    )
-
-
-def rms_norm_fp8_operand(
-    x: torch.Tensor, norm
-) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.dtype]]:
-    if not (
-        is_lightop_rms_fp8_quant_available()
-        and _is_narrow_rms_quant_input(x, norm.weight)
-    ):
-        return None
-    from lightop.norm import rms_norm_per_token_fp8_quant
-
-    q, scale = rms_norm_per_token_fp8_quant(
-        x,
-        norm.weight,
-        epsilon=norm.variance_epsilon,
-        fp8type=0,
-        residual=None,
-        update_input=True,
-    )
-    return q, scale, x.dtype
-
-
-def opt_into_int8_operand(linear, *, quantized_only=False) -> bool:
-    from sglang.srt.layers.quantization.base_config import LinearMethodBase
-
-    enabler = getattr(linear.quant_method, "enable_prequantized_input", None)
-    return bool(
-        isinstance(linear.quant_method, LinearMethodBase)
-        and callable(enabler)
-        and enabler(linear)
-        and (not quantized_only or supports_int8_quantized_input(linear))
-    )
-
-
-def rms_norm_int8_operand(x: torch.Tensor, norm) -> Optional[Int8PerTokenInput]:
-    if not supports_fused_rms_quant_input(x, norm.weight):
-        return None
-    q, scale = fused_rms_norm_per_token_quant(
-        input=x,
-        rms_weight=norm.weight,
-        epsilon=norm.variance_epsilon,
-        update_input=True,
-    )
-    return Int8PerTokenInput(x=x, q=q, scale=scale)
-
-
+@lru_cache(maxsize=2)
 def _strided_rms_quant_op(quant_dtype):
     if torch.version.hip is None:
         return None
     try:
         from lightop import rmsnorm
-    except Exception:
+    except (ImportError, OSError, RuntimeError):
         return None
     if quant_dtype == torch.int8:
-        version = getattr(rmsnorm, "RMS_NORM_INT8_QUANT_VERSION", 1)
+        version = getattr(rmsnorm, "RMS_NORM_INT8_QUANT_VERSION", getattr(rmsnorm, "SGLANG_NATIVE_RMS_QUANT_VERSION", 1))
         name = "rms_norm_dynamic_per_token_quant_sglang"
+        if not is_lightop_sglang_rms_quant_available():
+            return None
     else:
         version = getattr(rmsnorm, "RMS_NORM_FP8_QUANT_VERSION", 1)
         name = "rms_norm_per_token_fp8_quant"
@@ -370,6 +410,7 @@ def _rms_norm_strided_quant(x, norm, quant_dtype):
         or not _is_narrow_rms_quant_input(
             x, norm.weight, allow_strided=True, max_width=max_width
         )
+        # Native FP8 uses a signed 32-bit row-offset product.
         or x.shape[0] * x.stride(0) > 2147483647
         or not math.isfinite(norm.variance_epsilon)
         or norm.variance_epsilon <= 0
@@ -387,11 +428,13 @@ def _rms_norm_strided_quant(x, norm, quant_dtype):
 
 
 def rms_norm_strided_int8_operand(x: torch.Tensor, norm) -> Optional[Int8PerTokenInput]:
+    """Read the Q slice without modifying the packed projection's KV storage."""
     result = _rms_norm_strided_quant(x, norm, torch.int8)
     return Int8PerTokenInput(*result) if result is not None else None
 
 
 def rms_norm_strided_fp8_operand(x: torch.Tensor, norm):
+    """FP8 sibling of the same strided QNorm preparation."""
     result = _rms_norm_strided_quant(x, norm, torch.float8_e4m3fn)
     if result is None:
         return None

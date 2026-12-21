@@ -6,6 +6,9 @@ import types
 import dis
 import builtins
 import inspect
+import logging
+
+logger = logging.getLogger(__name__)
 from dataclasses import replace
 from contextlib import contextmanager, nullcontext, ExitStack
 from sglang.srt.layers.moe.utils import speculative_moe_backend_context, speculative_moe_a2a_backend_context
@@ -221,6 +224,8 @@ class DSparkV4StageMixin:
         )
         # Draft stage IDs overlap target layers, but draft experts are not EPLB-reordered.
         self.mlp.experts._skip_expert_location = True
+        if hasattr(self.mlp.experts, "uses_expert_location"):
+            self.mlp.experts.uses_expert_location = False
         self.stage_id = stage_id
         self.dim = config.hidden_size
 
@@ -651,6 +656,9 @@ class _ModelMethods:
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
+        reason = getattr(self, "_dspark_vp_weight_update_error", None)
+        if reason is not None:
+            raise RuntimeError(reason)
         if vars(self).get("is_lifecycle_only", False):
             return
         params_dict = dict(self.named_parameters())
@@ -1500,7 +1508,12 @@ class _WorkerMethods:
             if _is_hcu and self._draft_is_moe:
                 self._init_pp_context_feature_indices()
 
-        if getattr(self.model_runner.hisparse_coordinator, "is_dsv41", False):
+        if getattr(self.model_runner.hisparse_coordinator, "is_dsv41", False) or (
+            _is_hcu
+            and self._draft_is_moe
+            and disaggregation_mode == "decode"
+            and envs.SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT.get()
+        ):
             from hcu_sglang.layers.moe.deepep_current import DeepEPBuffer
             DeepEPBuffer.prepare_for_models(self.target_worker.model_runner.model, self.draft_model)
 
@@ -1850,6 +1863,29 @@ class _WorkerMethods:
     def _forward_prefill(
         self, batch: ScheduleBatch, on_publish, pp_proxy_tensors=None
     ) -> GenerationBatchResult:
+        target = self.model_runner.model
+        if (
+            self._is_pd_prefill
+            and self._draft_is_moe
+            and self.ps.pp_size == 1
+            and getattr(getattr(target, "config", None), "model_type", None) == "deepseek_v41"
+            and pp_proxy_tensors is None
+            and batch.forward_mode.is_extend_without_speculative()
+            and torch.device(self.device) == torch.device(self._kv_injector.model_runner.device)
+        ):
+            model = target.model
+            previous = getattr(model, "_dspark_aux_workspace_scope", None)
+            with ExitStack() as scope:
+                model._dspark_aux_workspace_scope = scope
+                try:
+                    return self._forward_prefill_impl(batch, on_publish, pp_proxy_tensors)
+                finally:
+                    model._dspark_aux_workspace_scope = previous
+        return self._forward_prefill_impl(batch, on_publish, pp_proxy_tensors)
+
+    def _forward_prefill_impl(
+        self, batch: ScheduleBatch, on_publish, pp_proxy_tensors=None
+    ) -> GenerationBatchResult:
         if batch.forward_mode.is_idle():
             return self._forward_idle_prefill(
                 batch=batch,
@@ -1964,6 +2000,42 @@ class _WorkerMethods:
             if state_slot is not None:
                 state_slot = state_slot[token_indices]
                 final_pos = final_pos[token_indices]
+        elif (
+            has_local_target_hidden
+            and self.ps.pp_size <= 1
+            and output_pp_proxy_tensors is None
+            and target_hidden.shape[0] == positions.shape[0]
+            and positions.shape[0] == sum(batch.extend_lens)
+            and getattr(draft_pool, "sliding_window", None)
+            and any(ext > draft_pool.sliding_window for ext in batch.extend_lens)
+        ):
+            win = int(draft_pool.sliding_window)
+            if len(batch.extend_lens) == 1:
+                start = batch.extend_lens[0] - win
+                target_hidden = target_hidden[start:]
+                cache_loc = cache_loc[start:]
+                positions = positions[start:]
+                if state_slot is not None:
+                    state_slot = state_slot[start:]
+                    final_pos = final_pos[start:]
+            else:
+                keep = []
+                offset = 0
+                for ext in batch.extend_lens:
+                    if ext > win:
+                        keep.extend(range(offset + ext - win, offset + ext))
+                    else:
+                        keep.extend(range(offset, offset + ext))
+                    offset += ext
+                keep_idx = torch.tensor(
+                    keep, dtype=torch.int64, pin_memory=pin_memory
+                ).to(device, non_blocking=True)
+                target_hidden = target_hidden.index_select(0, keep_idx)
+                cache_loc = cache_loc.index_select(0, keep_idx)
+                positions = positions.index_select(0, keep_idx)
+                if state_slot is not None:
+                    state_slot = state_slot.index_select(0, keep_idx)
+                    final_pos = final_pos.index_select(0, keep_idx)
 
         hcu_pp_context = (
             _is_hcu
@@ -2574,4 +2646,8 @@ def register_hooks():
             continue
         raw = vars(_WorkerMethods)[name]
         setattr(W.DSparkWorkerV2, name, _bind(raw, W, W.DSparkWorkerV2, name, decorators))
+    raw = _WorkerMethods._forward_prefill_impl
+    W.DSparkWorkerV2._forward_prefill_impl = _bind(
+        raw, W, W.DSparkWorkerV2, "_forward_prefill_impl", []
+    )
     _REGISTERED = True

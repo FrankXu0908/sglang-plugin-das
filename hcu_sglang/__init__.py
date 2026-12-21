@@ -27,6 +27,14 @@ def _register() -> None:
     apply_qwen36_serve_defaults()
     register_envs()
 
+    from hcu_sglang.utils.detection import has_visible_device
+
+    # A process that reaches no card (SGLang's CPU-only workers with the cards
+    # hidden) has nothing to bind the registrations to.
+    if not has_visible_device():
+        logger.info("[hcu_sglang] no card is visible in this process: nothing to register")
+        return
+
     if os.environ.get("HCU_KIMI31_DAY0") == "1":
         from hcu_sglang.kimi31_day0 import register_hooks
         register_hooks()
@@ -102,6 +110,8 @@ def _register() -> None:
     server_args_hooks.register()
     speculative_compat.register_hooks()
     multimodal_processor.register_hooks()
+    from hcu_sglang.multimodal.dsv41 import epd
+    epd.register_hooks()
     batch_overlap.register_hooks()
     quick_all_reduce.register_hooks()
     distributed.register_hooks()
@@ -264,8 +274,11 @@ def _register() -> None:
     silu_fp8.register()
     from hcu_sglang.models.qwen import qwen4_exp
     qwen4_exp.register_hooks()
-    from hcu_sglang import speculative_dspark
+    from hcu_sglang import speculative_dspark, numa_utils
     speculative_dspark.register_hooks()
+    numa_utils.register_hooks()
+    from hcu_sglang.speculative_vp import dspark as dspark_vp
+    dspark_vp.register_hooks()
     from hcu_sglang.layers.gemm import hooks as gemm_hooks
     gemm_hooks.register()
     logger.info("[hcu_sglang] optimization hooks registered")

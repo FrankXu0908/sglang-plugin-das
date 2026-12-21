@@ -1,0 +1,166 @@
+{
+  "schema_version": 1,
+  "scope": "DSV4.1 Flash EPD initial implementation; selected symbols only",
+  "official_sha": "baa9befa381511cd4d56f83980951e5a45fffc6d",
+  "das_sha": "b7a1eb6a751637249458ba697206a3c215baa1e9",
+  "plugin_base_sha": "5f285d04de871efae819dbe3cfb0bf2b3a698a21",
+  "adapter_sha": "bcec3e046cb5835410d0c8ab5503acbfdf0a3e9c",
+  "source_files": [
+    {
+      "path": "python/sglang/srt/models/deepseek_v4.py",
+      "blob": "4cbc671600700b6b7510ef4de17528ca0cff9558",
+      "sha256": "b5ec2f1850b8dd57358d934914a41aa2d7a6eb029fb9a753f9034cd29aae6930"
+    },
+    {
+      "path": "python/sglang/srt/multimodal/processors/deepseek_v41.py",
+      "blob": "8a6f101613eb78af6e2312b7c8acc4e4892014ff",
+      "sha256": "fae890fe9f6c3959c1614147e12d0fb4fbee0ff6cb6b132e6b6cc9fe423e5c72"
+    },
+    {
+      "path": "python/sglang/srt/disaggregation/encoder/receiver.py",
+      "blob": "bf02a57edde2b2f099ec8b6bf6ef98ce255e64e2",
+      "sha256": "caa48e755a69df194fac1127446d8d26b05e226488750c8a1c8a230b69ab2316"
+    },
+    {
+      "path": "python/sglang/srt/disaggregation/encoder/runtime.py",
+      "blob": "379ae4f6700b9c3540078c875f67336e15dfc99e",
+      "sha256": "d8a28edbdf60cb91637b73d30eab6fee6e85e24f0ddd6f7505aada17e7d7262f"
+    },
+    {
+      "path": "python/sglang/srt/disaggregation/encoder/server.py",
+      "blob": "7c90d8ff23d87e2c80193b70ffdebfe80e905f0a",
+      "sha256": "b5fc944fe8e0a0c427a92f355d15647088f014ed506e47cc9ddfbe18d3f420ce"
+    },
+    {
+      "path": "python/sglang/srt/disaggregation/encoder/http_server.py",
+      "blob": "e1b884063e1c5ffa3bdddd4dce1d5309a51f76c6",
+      "sha256": "9b55804034fd2045bfc8828a6a59ce0d584922360695d76978ef525c71586467"
+    },
+    {
+      "path": "python/sglang/srt/mem_cache/cp_cache_layer_split/staging.py",
+      "blob": "7cd5d868af26596489c99c6fa7e961e66cd86aaf",
+      "sha256": "54174dec5ba0d6fe6cc791e9df8689d46f0bf02063c8ac3cd87736d71b65eb15"
+    }
+  ],
+  "official_snapshot": [
+    {
+      "path": "python/sglang/srt/arg_groups/fields/disagg.py",
+      "sha256": "2710cb6e38d58069d81a8f44f48fa7de53d4b45fb2ebf9ac306cd706c2f9e2f7"
+    },
+    {
+      "path": "python/sglang/srt/arg_groups/pd_disaggregation_hook.py",
+      "sha256": "ec47c1e7bc6fc7ea24b05bbf2820f614a83394aeee6582d5477a5ef491453fcf"
+    },
+    {
+      "path": "python/sglang/srt/configs/model_config.py",
+      "sha256": "25e5f87f0dbebae2ae78201c9c20b1b74df4ed4fd0788ac55c333785f8e8ae4b"
+    },
+    {
+      "path": "python/sglang/srt/disaggregation/encoder/http_server.py",
+      "sha256": "e6f577f09b9bfa531284317a58d996fa721393aa45565a0d790447ab45c0366a"
+    },
+    {
+      "path": "python/sglang/srt/disaggregation/encoder/preprocessor.py",
+      "sha256": "8e522a4dca9fd6f362dad6676d9c8057cbf68ae7024675563b5256d6f84fe769"
+    },
+    {
+      "path": "python/sglang/srt/disaggregation/encoder/receiver.py",
+      "sha256": "4ef520bb68608bbf45830a99b9ee9fd1a76defc6b8fb465c027a4b39d2651032"
+    },
+    {
+      "path": "python/sglang/srt/disaggregation/encoder/runtime.py",
+      "sha256": "8ab09221dde6424c4976cdb5282c47fadd0d3bf162279e75d842954fd353e2c4"
+    },
+    {
+      "path": "python/sglang/srt/disaggregation/encoder/server.py",
+      "sha256": "1b76693220949152dbe746f853d4fe97af440125fc35869593a75cc5865c1f5c"
+    },
+    {
+      "path": "python/sglang/srt/environ.py",
+      "sha256": "80017ce7326d2af4d331518f1c3a3d24f1a379c8193f59b2ffabd54017c21441"
+    },
+    {
+      "path": "python/sglang/srt/layers/cp/interleave.py",
+      "sha256": "6bafd94af20dceefb95ca53048e287bfd921cd0a7198c1cc60479aba30078de2"
+    },
+    {
+      "path": "python/sglang/srt/managers/mm_schedule.py",
+      "sha256": "817444fee604fb19a009485effaba37566c3816aeeda5a73381f9e5cf97e2673"
+    },
+    {
+      "path": "python/sglang/srt/managers/mm_utils.py",
+      "sha256": "97e50fb1c38e374a21e9e092ffa7ebc1301247b43d7413498d7ca271a5178d71"
+    },
+    {
+      "path": "python/sglang/srt/managers/multimodal_processor.py",
+      "sha256": "572ff3ab34a8c63665e0ad1504f51c35c3faca83eca9b945583c71a0e5e3d8bc"
+    },
+    {
+      "path": "python/sglang/srt/managers/schedule_batch.py",
+      "sha256": "c382bf0066d70e19b4b9e38c92ff0029d39996238f8f0685f4c1dadbfa4e8a96"
+    },
+    {
+      "path": "python/sglang/srt/managers/scheduler.py",
+      "sha256": "ab23556739fc4a1a089da5d33f8cb925c14b7c68ae564294b5ed13d96b427c36"
+    },
+    {
+      "path": "python/sglang/srt/model_executor/runner/eager_runner.py",
+      "sha256": "76c5df2a68505b80d286a7c99ed9ba28955eb6396ead2942d752d7ec35eae56b"
+    },
+    {
+      "path": "python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py",
+      "sha256": "79dfe054614988172acb88a616824ecb437ea0848337840d170e1a57f3979bab"
+    },
+    {
+      "path": "python/sglang/srt/models/deepseek_v4.py",
+      "sha256": "eeaa3ab04c6029be913d49ea43cff7c12c97e5844735ce16ca472c3cb61b5668"
+    },
+    {
+      "path": "python/sglang/srt/models/deepseek_v41_vit.py",
+      "sha256": "29f4d98802b28ac443699c9a899e3b66406d54cc33a757017d506549a45c94eb"
+    },
+    {
+      "path": "python/sglang/srt/multimodal/deepseek_v41_image_processing.py",
+      "sha256": "4e9dd81161974df583959cdd977e7f10134a55598608fd1dcb18e08be35d3f65"
+    },
+    {
+      "path": "python/sglang/srt/multimodal/encoder_preprocessing.py",
+      "sha256": "16ce42db23c82c43725633f58e9d462613f0b619409442ecc0ea1bd635eb7c3b"
+    },
+    {
+      "path": "python/sglang/srt/multimodal/processors/base_processor.py",
+      "sha256": "e2623182972393c7d566eb92b4e26fc39c33deaf685f91f562e8f365507afad7"
+    },
+    {
+      "path": "python/sglang/srt/multimodal/processors/deepseek_v41.py",
+      "sha256": "9be4389d0f121615581f2b9fd9799894ccd74c4fdb65c597d8aaa7b302036c8e"
+    },
+    {
+      "path": "python/sglang/srt/plugins/hook_registry.py",
+      "sha256": "0144d8c3e5ee294322894f88b8ad3bd49edad15c124650e4e834d0366815dc7d"
+    },
+    {
+      "path": "python/sglang/srt/utils/common.py",
+      "sha256": "5423d1bb153e72852306934ab56ee0b3eccab8b3ec6395dc9da0fea79f7e74da"
+    }
+  ],
+  "adaptations": [
+    "Reuse official generic EPD transports and request lifecycle; no DAS runtime import",
+    "E TP1 and E/P PP1 admission; P CP path remains device validation pending",
+    "Encoder role returns tensor to fixed official MMEncoder; local model returns per-item spans",
+    "Preserve official msgspec fields; process-local item leases in __dict__; event-deferred pool reuse",
+    "Filter mm request indices for official split embedding consumer; preserve scheduler hash IDs",
+    "CP wrapper remaps model IDs before native sharding and delegates final logits to existing owned PD/DSpark helper",
+    "Error methods extracted from fixed official functions; only status-code propagation changed; globals rebound to host after apply; FastAPI route binding synchronized before launch",
+    "Native item has no padding_sequence; pad using set_pad_value and inclusive spans"
+  ],
+  "validation": {
+    "cpu": "19 tests passed against selected official source fixtures; see docs",
+    "complete_host_import": "pending",
+    "hcu_epd_service": "pending",
+    "adapter_combination": "pending",
+    "cp8_and_dspark": "pending",
+    "vit_packed_graph": "pending",
+    "w4a8_decode_route": "missing implementation recorded separately"
+  }
+}

@@ -349,6 +349,12 @@ def around_linear_apply(original, self, layer, x, bias=None, input_quant_args=No
     if type(layer.scheme) is Q.CompressedTensorsW8A8Fp8:
         layer.scheme._apply_weights_supported_kwargs = _SCHEME_APPLY_PARAMETERS
         return apply_weights(layer.scheme, layer, x, bias, input_quant_args, silu_quant_args)
+    if input_quant_args is not None or silu_quant_args is not None:
+        from hcu_sglang.layers.quantization import compressed_int8
+
+        return compressed_int8.around_linear_apply(
+            original, self, layer, x, bias, input_quant_args, silu_quant_args
+        )
     return linear_apply(self, layer, x, bias, input_quant_args, silu_quant_args)
 
 

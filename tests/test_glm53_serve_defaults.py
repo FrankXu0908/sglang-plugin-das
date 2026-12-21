@@ -3,9 +3,11 @@ import os
 import sys
 import tempfile
 import unittest
+from enum import Enum
+from importlib import import_module
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
 
 from hcu_sglang.serve_defaults import apply_glm53_serve_defaults
 
@@ -61,7 +63,7 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.path = Path(tmp) / "renamed-int8"
         self.path.mkdir()
-        self.detection = SimpleNamespace(is_hcu=lambda: True)
+        self.detection = NS(is_hcu=lambda: True)
         self.enterContext(
             patch.dict(sys.modules, {"hcu_sglang.utils.detection": self.detection})
         )
@@ -70,6 +72,114 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
     def apply(self, config, *args):
         (self.path / "config.json").write_text(json.dumps(config))
         return apply_glm53_serve_defaults(["--model-path", str(self.path), *args])
+
+    def resolve_runner(self, config, a2a="deepep", runner="auto", hcu=True):
+        view = NS(
+            model_path=str(self.path),
+            moe_a2a_backend=a2a,
+            moe_runner_backend=runner,
+            tp_size=8,
+            speculative_moe_runner_backend=None,
+        )
+        args = NS(moe_runner_backend=runner)
+        model = NS(hf_config=NS(to_dict=lambda: config) if config else None)
+        modules = {
+            "sglang.srt.arg_groups.arg_utils": NS(is_record=Mock()),
+            "sglang.srt.arg_groups.model_override_base": NS(
+                resolving_view=lambda _: view, model_config_of=lambda _: model,
+            ),
+            "sglang.srt.arg_groups.overrides": NS(
+                declare_resolution=lambda _, source, **kw: vars(view).update(kw),
+            ),
+            "sglang.srt.environ": NS(envs=Mock()),
+            "sglang.srt.model_executor.cuda_graph_config": NS(Backend=Mock()),
+        }
+        with patch.dict(sys.modules, modules):
+            hooks = import_module("hcu_sglang.server_args_hooks")
+            with patch.object(hooks, "is_hcu", return_value=hcu):
+                self.assertIs(hooks._moe_resolution(args, lambda record: record), args)
+        self.assertEqual(args.moe_runner_backend, runner)
+        self.assertIsNone(view.speculative_moe_runner_backend)
+        return view.moe_runner_backend
+
+    def test_glm53_deepep_runner_and_quant_method(self):
+        config = checkpoint("w4a8")
+        config["architectures"] = ["GlmMoeDsaForCausalLM"]
+        quant = config["quantization_config"]
+        quant["format"] = "pack-quantized"
+        group = quant["config_groups"]["experts"]
+        group["weights"].update(symmetric=True, actorder=None)
+        group["input_activations"]["symmetric"] = True
+        backend = Enum("Backend", {"DEEPEP": "deepep", "AUTO": "auto"})
+        self.assertEqual(
+            self.resolve_runner(config, backend.DEEPEP, backend.AUTO), "deep_gemm"
+        )
+        (self.path / "config.json").write_text(json.dumps(config))
+        runner = self.resolve_runner(None)
+        self.assertEqual(runner, "deep_gemm")
+        self.assertEqual(self.resolve_runner(checkpoint("fp8")), "auto")
+
+        scheme = {k: NS(**group[k]) for k in ("weights", "input_activations")}
+        ct = NS(
+            quant_format=quant["format"],
+            target_scheme_map={},
+            ignore=[],
+            _add_fused_moe_to_target_scheme_map=Mock(),
+            get_scheme_dict=Mock(return_value=scheme),
+            _is_dynamic_token_w4a8=lambda w, a: (
+                w.num_bits == 4 and a.num_bits == 8 and a.dynamic
+            ),
+        )
+        moe = NS(
+            get_deepep_mode=Mock(),
+            get_moe_a2a_backend=lambda: NS(is_megamoe=lambda: False, is_deepep=lambda: True),
+            get_moe_runner_backend=lambda: NS(is_deep_gemm=lambda: runner == "deep_gemm"),
+        )
+        modules = {
+            "torch": Mock(), "torch.nn": Mock(), "torch.nn.functional": Mock(),
+            "compressed_tensors": NS(
+                CompressionFormat=NS(pack_quantized=NS(value="pack-quantized"))
+            ),
+            "compressed_tensors.quantization": NS(
+                QuantizationStrategy=NS(CHANNEL="channel"),
+                QuantizationType=NS(INT="int"),
+            ),
+            "sglang.srt.layers.moe.utils": moe,
+            "sglang.srt.layers.moe.fused_moe_triton": NS(FusedMoE=NS),
+            "sglang.srt.layers.quantization.base_config": NS(FusedMoEMethodBase=object),
+            "sglang.srt.layers.utils": NS(set_weight_attrs=Mock()),
+            "hcu_sglang.layers.quantization.w4a8_utils": NS(w4a8_weight_repack_impl=Mock()),
+        }
+        with patch.dict(sys.modules, modules):
+            impl = import_module("hcu_sglang.layers.quantization.compressed_w4a8")
+            method = impl.around_get_quant_method(
+                Mock(side_effect=AssertionError), ct, NS(moe_ep_size=8),
+                "model.layers.3.mlp.experts",
+            )
+            self.assertIsInstance(method, impl.HCUW4A8Int8DeepEPMoEMethod)
+            self.assertFalse(method.use_mega_moe)
+
+    def test_glm53_runner_exclusions(self):
+        config = checkpoint("w4a8")
+        for runner in ("triton", "aiter", "cutlass", "flashinfer_trtllm"):
+            with self.subTest(runner=runner):
+                self.assertEqual(self.resolve_runner(config, runner=runner), runner)
+        self.assertEqual(self.resolve_runner(config, a2a="none"), "auto")
+        self.assertEqual(self.resolve_runner(config, hcu=False), "auto")
+        for other in (
+            checkpoint("fp8"), checkpoint("w4a8", flash=True),
+            dict(config, model_type="deepseek_v3"), dict(config, num_hidden_layers=77),
+            dict(config, architectures=["DeepseekV3ForCausalLM"]),
+        ):
+            self.assertEqual(self.resolve_runner(other), "auto")
+        group = config["quantization_config"]["config_groups"]["experts"]
+        for changes in (
+            {"num_bits": 8}, {"strategy": "group"}, {"symmetric": False}, {"actorder": "group"}
+        ):
+            with self.subTest(weights=changes), patch.dict(group["weights"], changes):
+                self.assertEqual(self.resolve_runner(config), "auto")
+        group["input_activations"]["dynamic"] = False
+        self.assertEqual(self.resolve_runner(config), "auto")
 
     def test_tp_and_explicit_environment(self):
         os.environ["SGLANG_HCU_USE_LIGHTOP_ROPE"] = "0"
@@ -111,6 +221,7 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
             config, "--enable-dp-attention", "--dp-size=2", "--dcp-size", "4"
         )
         self.assertEqual(s["SGLANG_DSA_FUSE_TOPK"], "0")
+        self.assertEqual(s["SGLANG_DISABLE_DSA_INDEXER_FUSION"], "1")
         self.assertEqual(s["SGLANG_GLM_HCU_GEMM"], "1")
         for pp in (1, 2):
             with self.subTest(pp=pp), patch.dict(os.environ, clear=True):

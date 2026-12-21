@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import gc
 import os
 import socket
 import time
@@ -12,13 +13,14 @@ from sglang.srt.weight_cache.daemon import (
     recv_msg, send_msg, spawn_world_rank,
 )
 
-from .protocol import CacheConfig, check_ipc_quant_support, collect_layout_env, compute_weight_layout_stamp
+from .protocol import CacheConfig, check_ipc_quant_support, collect_layout_env, compute_weight_layout_stamp, is_hcu_dsv41_w4a8_ipc
 from .transport import TorchIpcTransportBackend
 
 
 class WeightCacheDaemon(upstream.WeightCacheDaemon):
     def load(self):
         """Full loading pipeline: disk → TP shard → quantize → export IPC handles."""
+        os.environ["WEIGHT_CACHE"] = "daemon"
         # CUDA IPC weight sharing relies on torch's _share_cuda_ handle export,
         # which only exists on CUDA-alike platforms (CUDA / ROCm). Fail loud here
         # instead of dying deep inside the export with an opaque error.
@@ -81,7 +83,9 @@ class WeightCacheDaemon(upstream.WeightCacheDaemon):
 
         # Refuse unsupported quant methods before creating distributed groups
         # or touching model weights.
-        check_ipc_quant_support(quant_method, quant_config, where="daemon")
+        model_arch = (model_config.hf_config.architectures or [""])[0]
+        check_ipc_quant_support(quant_method, quant_config, where="daemon", model_arch=model_arch)
+        self._hcu_dsv41_w4a8 = is_hcu_dsv41_w4a8_ipc(quant_method, quant_config, model_arch)
 
         # The initialized groups are the authority for rank identity. This
         # avoids maintaining a second copy of the model-parallel hierarchy.
@@ -91,11 +95,7 @@ class WeightCacheDaemon(upstream.WeightCacheDaemon):
         moe_ep_rank = get_parallel().moe_ep_rank
         self.config = CacheConfig(
             model_path=self.model_path,
-            model_arch=(
-                model_config.hf_config.architectures[0]
-                if model_config.hf_config.architectures
-                else ""
-            ),
+            model_arch=model_arch,
             tp_size=self.tp_size,
             tp_rank=self.tp_rank,
             pp_size=self.pp_size,
@@ -117,7 +117,7 @@ class WeightCacheDaemon(upstream.WeightCacheDaemon):
             dtype=str(model_config.dtype),
             revision=self.revision or "",
             **compute_env_stamp(),
-            weight_layout_stamp=compute_weight_layout_stamp(),
+            weight_layout_stamp=compute_weight_layout_stamp(hcu_dsv41_w4a8=self._hcu_dsv41_w4a8),
         )
 
         current_platform.empty_cache()
@@ -152,6 +152,7 @@ class WeightCacheDaemon(upstream.WeightCacheDaemon):
         # Ensure every post-processing kernel has retired before we export the
         # memory: clients map these tensors read-only via IPC and would otherwise
         # risk observing half-written weights.
+        gc.collect()
         current_platform.synchronize()
         current_platform.empty_cache()
         self.preloaded_weights_bytes = max(

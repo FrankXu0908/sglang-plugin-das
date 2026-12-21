@@ -110,8 +110,12 @@ def configure_bf16_decode_gather(backend, is_hcu):
     )
     flash = envs.SGLANG_DSV4_HCU_USE_BF16_FLASH_MLA
     lightop = envs.SGLANG_DSV4_HCU_USE_LIGHTOP_BF16_GATHER
-    enabled = flash.get() and (flash.is_set() or backend._dsv41_fp8_decode_gather)
-    native = lightop.get() and (lightop.is_set() or (backend._dsv41_fp8_decode_gather and enabled))
+    decode_default = backend._dsv41_fp8_decode_gather or (
+        backend._dsv4_compact_gather_enabled and is_hcu
+        and not pool.is_bf16_attention_kv_cache
+    )
+    enabled = flash.get() and (flash.is_set() or decode_default)
+    native = lightop.get() and (lightop.is_set() or (decode_default and enabled))
     backend._dsv4_bf16_flashmla_decode = enabled
     backend._dsv4_lightop_bf16_gather = native
     backend._dsv4_lightop_kvcache_op = None
@@ -165,7 +169,7 @@ def configure_bf16_decode_gather(backend, is_hcu):
 def use_bf16_decode_gather(backend, mode):
     if not backend._dsv4_bf16_flashmla_decode:
         return False
-    if backend._dsv41_fp8_decode_gather:
+    if backend._dsv41_fp8_decode_gather or backend._dsv4_compact_gather_enabled:
         return mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2()
     return not mode.is_idle()
 

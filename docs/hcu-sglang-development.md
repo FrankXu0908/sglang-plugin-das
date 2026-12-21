@@ -82,6 +82,8 @@
 
 - [2026-12-18 DSA backend Q8KV8 env 1.0.0 兼容](#2026-12-18-dsa-backend-q8kv8-env-100-兼容)
 
+- [2026-12-21 HCU current_dsa Indexer 禁用 CUDA 专属融合路径](#2026-12-21-hcu-current_dsa-indexer-禁用-cuda-专属融合路径)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -7529,3 +7531,88 @@ SGLang 1.0.0 使用三维 KV 缓存时，原配方在 EAGLE Verify 图捕获期�
 仅在 `qwen4-35b-a3b-bf16.yaml` 中将 `SGLANG_HCU_QSA_DECODE_IMPL` 默认设为 `native-paged`。显式环境变量和部署配置仍可覆盖默认值。全局默认、其他精度、Prefill 选项和原生算子的适用条件保持不变。不支持原生分页的输入仍沿用既有回退路径。
 
 使用 SGLang 1.0.0 镜像，仅替换插件。BW1000 64G（E5M2 KV）和 BW1100 144G（E4M3 KV）均沿用原 Cookbook 的 TP2、`--mem-fraction-static 0.90` 和 EAGLE 3/1/4，未显式指定 QSA 实现。日志确认每台机器的两个 TP 进程均启用原生分页解码，并完成 Prefill、Verify 和 Draft 图捕获。两种机型各通过 6 个对话用例，批大小 1 和 48 的续写结果均符合预期，正常结束且投机验证计数非零。BW1100 96G 仅检查配方解析，未做实机测试。未验证 PD 分离、全量精度和吞吐。
+
+## 2026-12-19 不完整 256 K tile 的批不再经 LightOp 分发进 smooth ASM
+
+承接 Hy3-Channel-INT8-w8a8 在 SGLang 1.0.0 上 TP8 的模型 CI：提示为 17 或 31 个 token 的请求输出乱码，16 个 token 的请求正常，服务端无报错。与中英文、图回放和分词无关。
+
+- 原因：TP8 下每个 rank 的共享专家 down 投影是 N=4096、K=192（1536 / 8）。多于 16 token 的批经 LightOp 公共分发（`lightop/gemmopt.py::gemm_w8a8_smooth` 的 `m > 16` 分支）不看 K，一律交给 smooth ASM 内核 `gemm_w8a8_smooth_asm`；该内核在 K 不是完整 256 tile 时算错，出错范围随 N 变化：N=4096 和 3072 时 17–32 token 整批非有限值，N=2048 到 64 token，N=1536 到 96，N=1024 到 128；K=384（一个半 tile）在 N 不超过 2048 时同样出错；K 是 256 整倍数时全部正确。17→20、31→32 的补齐批正落在其中。证据：CI 镜像 `sglang:1.0.0-ubuntu22.04-dtk2610-py3.12-20261218-2204`（LightOp 0.6.0）单卡直调包装的两轮 K×M×N 扫描；TP8 单层随机权重玩具在 17→20 token 的批上复现非有限 logits。
+- 修改：`hcu_sglang/layers/quantization/quant_ops.py::triton_scaled_mm` 在 HCU 上对 K 不是 256 整倍数、多于 16 token 的二维批直接调用 LightOp 自己的 Triton 内核（`lightop._lmslim_native.layers.gemm.int8_utils.matmul_int8`，即其分发器拒绝形状时的回退），有 bias 时同公共接口相加；与 `SGLANG_HCU_W8A8_USE_LIGHTOP` 的取值无关，与插件自己直调 ASM 的“完整 K tile”规则一致。16 token 及以下的批不经过该内核，路径不变。内核本身的缺陷在 LightOp，需另转 LightOp 组。
+- 回归：`tests/runtime/quant_ops_gpu.py` 新增两条——(N=4096, K=192, 17/20/24/32 token)、K=320/448、N=2048/1024/1536 的出错点与图回放重放，断言不调用 ASM、输出有限且对浮点参考一致，并保留 K=512 仍走 ASM 的对照；`tests/runtime/quant_ops_dispatch.py` 新增两条分发用例，`test_tuned_configuration_bias_partial_k_and_large_m_preserve_triton` 的部分 K 变体改为断言直接走 Triton 内核。
+- 验证：同一份用例打到修复前的线头（`daa6769b`），带卡两条红（调用了 ASM；回放数值对不上），修复树上 5 条全过；分发用例在修复树上 9 条全过；本机 L0 passed（1182 py）。修复树上 N=4096、K∈{64,128,192,256,320,384,448,512,768,1664}、M=1..256 的扫描全部无错。TP8 单层随机权重玩具（`--load-format dummy`）换成修复树后，6 个批次（含 17→20 token 的补齐批）回放与 eager 逐位相同、logits 全部有限，而修复前 17 token 批的 logits 为 NaN。
+- 代价：N=4096、K=192 时 64–256 token 的批由 ASM 换成 Triton，每次调用慢约 0.05 ms（0.08 对 0.03）；2048 token 起 Triton 更快；解码批不变。
+- 未验证：整机真实模型 17–32 token 请求的端到端复验（等空节点）。
+- 补记（2026-12-20）：本笔没有更新 `tests/contracts/runtime_owned_sources.json`，`quant_ops.py` 的目标哈希与声明的增量都对不上，`tests/test_runtime_owned_sources.py` 在本线为红（2 failed，本笔之前 4 passed）。已把新增的辅助函数与规则块登记为两条反向替换并刷新目标哈希，回放后得到上游源哈希。
+- 补记二（2026-12-20）：#333（`be511398`）合入后同一行再次对不上。它把 `_dsv41_prefill_arch` 接在 `_lightop_triton_int8_mm` 后面，中间只隔一个空行（上游源文件是两个），又在 `if dsv41_prefill:` 分支后多留一个空行；登记的 4 条增量删得掉它加的四个块，但这两处空行位移没有登记，声明的目标哈希也不是该文件的哈希。线头在 LF 导出上是 2 failed / 3 passed（127 个子用例），其余 63 行都过。在它的 4 条之后补两条空行增量（各 `once`），并按合并后的文件重算目标哈希；这一行 14 条增量回放后得到上游源哈希。
+
+## DeepSeek V4.1 Flash 1214 的 INT4 Engram 和 P/D 投票
+
+- 将临时兼容模块中的查表逻辑移入 plugin。HCU 上的 `deepseek_v41` 声明 `engram_embed_quant=int4` 时，解码层选用 `Int4Engram`，其他量化格式沿用原实现。无需覆盖 SGLang 安装文件或改动 adapter。
+- 仅支持每个 TP rank 独立持有的 CPU 分片，行宽 256，每 32 个值共用一个 BF16 缩放因子，零点为 8。加载时检查 `weight_packed`、`weight_scale`、`weight_shape` 的类型、形状和完整性。非本分片的行输出零，继续使用 SGLang 的通信路径。
+- Decode 预分配阶段的可选条件可能为 `None`。投票前将其转为布尔值，当前 rank 以 0 参与归约，避免 `int(None)` 异常。
+- SGLang 1.0.0 容器中，`pytest -q tests/runtime/test_engram_int4.py` 通过 4 项，指定 `SGLANG_SOURCE_ROOT` 后 `python -m unittest discover -s tests -p test_pd_kv_storage.py` 通过 26 项。抽取 1214 权重第 1、14 层的首段、中段和尾段，各取 64 行，INT32 和 INT64 索引的 DCU 输出均与 CPU 解包结果逐元素相等。
+- 两个分片在单卡上分别验证。本次未用集成后的 plugin 重启完整模型或复跑多机精度。此前 IFB 与 P/D 分数来自临时兼容模块。
+
+## 2026-12-20 SGLang 1.0.0 上的 DeepSeek V4.1 Flash P/D 优化
+
+### 迁移范围
+
+在 `d0e8a17` 上对照本地 `main` 的 `3bdbf7a`，逐项合入以下运行时代码及配套测试，保留 1.0.0 的模型加载、KV 存储和共享专家接口。adapter 不变。
+
+| 来源 | 合入内容 |
+| --- | --- |
+| `a1b135d` | 挑选 DSPARK 分块预填充、P/D 轮询和完成队列相关改动。保留 1.0.0 已有的图捕获回退和原生缓存插入结果复用。 |
+| `63c5dcb` | mHC 预填充投影的 whole-K Triton 路径。 |
+| `ac69725` | CP 解码稀疏 KV 的索引顺序和边界处理。 |
+| `2322db5` | 限制 LayerSplit CP 预填充时稠密 MQA logits 的临时空间。 |
+| `3bdbf7a` | W4A8 投影和 MoE、DSPARK、DeepEP、窗口 KV 传输、NUMA 以及多模态 EPD 依赖。保留上游来源记录及 EPD 示例。 |
+
+### 1.0.0 接口处理
+
+- 保留原有 INT4 Engram 分片选择和 Decode 预分配投票。共享专家路由读取 `num_shared_topk_slots`，视觉路由已追加的共享列不参与路由专家重映射。
+- 沿用 1.0.0 的压缩线性层和草稿 logits 注册入口，分别分派量化输入及词表并行路径，避免重复注册。同版本多模态类型从 `req_types` 和 `multimodal.modality` 导入。
+- 记录变更后的实现哈希，保留历史来源哈希和逆向还原规则。单测按 1.0.0 的原生 mHC 和路由接口构建测试桩。
+
+### 验证边界
+
+在 gfx936 上，小于 4096 行的非空输入避开不支持该形状的 BF16x3。BF16 FlashMLA 同时使用主 KV 和额外 KV 时回退至分块 PyTorch 实现。原生 1.0.0 使用插入返回的节点保护缓存，不重复挂接旧版 SWA checkpoint 回查逻辑。
+
+SGLang 1.0.0 同镜像隔离测试通过 116 个专项用例及 75 个子用例，另有 26 个 P/D KV 存储用例通过。通用单测发现扩散模型 FP8 注册列表预期缺少 requantize_with_max_scale，在原提交 d0e8a17 的同一测试中复现。未验证 EPD 多模态集群、其他芯片及所有可选算子的同输入数值对齐。服务压测与完整题集结果另行记录。
+
+双机首启暴露两个仅在实际服务配置下触发的问题。预填充融合边界按 1.0.0 从 layernorm 导入 RMSNorm 内核。原生模型没有 determine_num_fused_shared_experts 时，沿用 1.0.0 的 get_num_fused_shared_experts 读取加载器选择。静态检查通过，双机结果另记。
+
+统一预填充会在 P 进程加载 HCU mHC 边界，设备检测改用 sglang.srt.utils 的 1.0.0 导出。D 进程没有启用该路径。
+
+DSPARK 草稿层在 SGLang 1.0.0 上关闭 `uses_expert_location`，让原生加载器按 EP rank 分配逻辑专家，避免套用主模型的静态专家重排表。旧版继续使用 `_weight_loader_physical`。在安装 1.0.0 的环境中执行 `python3 tests/runtime/dspark_expert_loading_cpu.py` 可验证权重与量化尺度的分片、共享专家及主模型重排。
+
+当前 1.0.0 adapter 缺少 `sgl_kernel.dsv41_int8`。未开启打包服务时，gfx936 上符合形状的 WoA 投影沿用本分支的原生 HIP 内核，其余投影使用原有逐组 INT8 实现。提供新模块的环境继续使用服务入口。`HCU_PLUGIN_RUN_GPU_TESTS=1 python3 tests/runtime/channelwise_int8_native.py` 已验证数值、图回放和双流。
+
+SGLang 1.0.0 的原生 `StateType` 没有 `DSV41_SWA_WINDOW`。DSPARK 握手和传输通过插件协议识别窗口组件，兼容原生双 SWA 布局。`test_dsv41_pd_window_transfer.py` 直接传入原生 SWA 和插件窗口枚举，避免替换原生枚举后漏测。
+
+## 2026-12-20 GLM-5.3 Channel W4A8 的 DeepEP 默认 runner
+
+2026-12-18 CI F 组未指定 MoE runner 时，DeepEP 保留了 `auto`，量化分发落入仅支持标准分发和 EP=1 的 Triton 路径。现在 `server_args_hooks.py` 在 SGLang 1.0.0 完成 A2A 解析后、草稿模型继承默认值和运行时初始化前，通过参数声明将匹配的 `auto` 解析为 `deep_gemm`。显式 runner 和非 DeepEP 的 TP8 路径保持原行为。
+
+识别复用 `serve_defaults.py` 中的主模型类型、层数、隐藏维度、专家数和 compressed-tensors 量化组检查。优先读取 `hf_config`，缺少量化信息时读取模型目录的 `config.json`。仅对 HCU 上的 GLM-5.3 Channel INT4 权重和动态 token INT8 激活启用。量化方法选择和 Triton 的 EP=1 限制均未改动。
+
+本地 CPU 回归覆盖配置来源、字符串与枚举、显式选择、设备及模型排除条件，并验证分发构造出 `HCUW4A8Int8DeepEPMoEMethod`。隔离运行官方解析和初始化函数，确认草稿默认继承及显式值保留。GLM 运行时、启动默认值、钩子与工具契约用例通过，工具契约使用本地对象准备测试引用。额外源码快照检查仍有基线已有的 `quant_ops.py` 哈希差异。未在 HCU 实机运行 F 组或验证生成精度。
+
+## 2026-12-21 HCU current_dsa Indexer 禁用 CUDA 专属融合路径
+
+- 原因：HCU 在 `adapter` 侧将 `_is_cuda` 暴露为 `True`。`hcu_sglang/layers/attention/current_dsa/indexer.py` 中 `Indexer.__init__` 判断 `use_dsa_indexer_fusion` 时未排除 `_is_hcu`，导致构建了仅 CUDA 路径使用的 `wk_weights_proj` 而未创建 `wk` / `weights_proj`；而 `_is_hcu` 的前向分支（`_get_q_k_bf16`、`_weights_proj_bf16_in_fp32_out` 等）均直接访问 `self.wk` 与 `self.weights_proj`，在 GLM-5.3 验证图捕获时必现 `AttributeError: 'Indexer' object has no attribute 'wk'`。同时 `hcu_sglang/serve_defaults.py` 的 `_GLM53_BASE` 未补齐与 `adapter` 约定由插件接管的 `SGLANG_DISABLE_DSA_INDEXER_FUSION=1`。
+- 改动：
+  - `hcu_sglang/layers/attention/current_dsa/indexer.py`：`self.use_dsa_indexer_fusion` 条件补充 `and not _is_hcu`（与 `glm5_next/indexer.py` 保持一致），保留非 HCU CUDA 原有融合路径。
+  - `hcu_sglang/serve_defaults.py`：`_GLM53_BASE` 补充 `"SGLANG_DISABLE_DSA_INDEXER_FUSION": "1"`。
+  - `tests/contracts/runtime_reviewed_definitions.json`：刷新 `Indexer` 与 `Indexer.__init__` 的 `owned_ast_sha256` 及适配说明。
+  - `tests/test_dsa_indexer_hcu_fusion.py`、`tests/test_glm53_serve_defaults.py`：新增并补齐 HCU/非 HCU CUDA 构造与默认环境变量回归单测。
+- 实际验证：
+  - 本地 L0 门禁：`python3 ci/l0_gate.py`、`python3 tools/build_migration_plan.py --check`、`python3 tools/build_guide.py --check`、`git diff --check` 通过；`tests/test_dsa_indexer_hcu_fusion.py`、`tests/test_runtime_triage.py`、`tests/test_runtime_owned_sources.py`、`tests/test_glm53_serve_defaults.py` 全通过。
+  - 8 卡 gfx938 144G 实机（SGLang 1.0.0 容器同步本修复 + `release/sglang_v1.0.0` 最新插件/适配层 + `#335`/`#394`）：`GLM-5.3-Channel-FP8-w8a8` IFB `DP8EP8` 与 `DCP4` 两套配方均完成权重加载、CUDA Graph 捕获并正常就绪（`/v1/models` 200），算术请求（`17 * 23`）均输出正确结果 `391`。
+- 未验证：
+  - `GLM-5.3-Channel-INT4-w4a8`（TP8 / DP8EP8 / DCP4）与完整精度基准评测待实机空闲节点复验；`GLM-5.3-Flash` 实机复读与 VMFault 属独立问题，不在本笔改动范围。
+
+## 2026-12-21 DeepSeek-R1 的 FlashMLA 索引和共享专家路由
+
+基于 `release/sglang_v1.0.0` 的 `7d56ab8`，保留已有的 FA3、请求调度和 TopKConfig 适配。HCU MLA 的普通执行、图捕获和回放统一调用宿主索引内核，按输出宽度计算第二维网格。旧宿主缺少分块函数时使用一维网格。DeepSeek-V2 优先读取宿主暴露的融合专家数，带偏置的分组路由按门控实际输出宽度计数，仅在已有共享列时将其排除在路由重映射之外。
+
+CPU 用例 `tests/test_deepseek_mla_routing.py` 验证空输入、一维和二维网格、8 个路由专家加 1 个共享专家的门控入参，以及有无共享列时的重映射输入。未在此分支运行 HCU 推理或验证生成精度。本机未安装 SGLang，宿主路由源码对比跳过。

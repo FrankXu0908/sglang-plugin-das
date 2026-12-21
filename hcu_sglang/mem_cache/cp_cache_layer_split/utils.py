@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
+from hcu_sglang.config import cp_cache_layer_split_enabled
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
@@ -14,7 +15,7 @@ def should_use_cp_cache_layer_split_pool(model_runner: ModelRunner) -> bool:
     """Whether this model runner should construct a Cache LayerSplit pool."""
     return (
         not model_runner.is_draft_worker
-        and model_runner.server_args.enable_cp_cache_layer_split
+        and cp_cache_layer_split_enabled()
     )
 
 

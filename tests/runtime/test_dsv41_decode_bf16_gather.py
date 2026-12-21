@@ -22,6 +22,8 @@ def options(quant="fp8", layout=KVLayout.V4, bf16=False, model="deepseek_v41"):
         hf_quant_config={"quant_method": quant} if isinstance(quant, str) else quant,
     )
     return SimpleNamespace(
+        _dsv4_compact_gather_enabled=False,
+        _compact_verify_gather=None,
         model_runner=SimpleNamespace(model_config=config),
         token_to_kv_pool=SimpleNamespace(kv_layout=layout, is_bf16_attention_kv_cache=bf16),
     )
@@ -180,7 +182,53 @@ def test_decode_gather_graph_changes_and_reference(queries, extra_page, native, 
         assert backend._dsv4_bf16_flashmla_workspaces == {}
 
 
-def test_native_flashmla_decode_uses_gathered_rows(monkeypatch):
+@pytest.mark.parametrize(
+    "cp_size, ratio, mode, v41, ordered",
+    [
+        (8, 1, ForwardMode.DECODE, True, True),
+        (8, 2, ForwardMode.DECODE, True, True),
+        (1, 2, ForwardMode.DECODE, True, False),
+        (8, 4, ForwardMode.DECODE, True, False),
+        (8, 2, ForwardMode.DECODE, False, False),
+        (8, 2, ForwardMode.EXTEND, True, False),
+        (8, 2, ForwardMode.TARGET_VERIFY, True, False),
+    ],
+)
+def test_cp_decode_sparse_index_order(monkeypatch, cp_size, ratio, mode, v41, ordered):
+    register_envs()
+    from hcu_sglang.models.deepseek.current_v4.hcu_backend import backend as attention
+
+    monkeypatch.setattr(attention, "_is_hcu", True)
+    monkeypatch.setattr(attention, "get_parallel", lambda: SimpleNamespace(attn_cp_size=cp_size))
+    backend = object.__new__(attention.DeepseekV4AttnBackend)
+    backend.is_dsv41 = v41
+    backend._compact_verify_gather = None
+    backend._dsv4_bf16_flashmla_decode = False
+    backend.head_dim_v = 512
+    backend.softmax_scale = 512 ** -0.5
+    backend._call_flash_mla_with_kvcache = lambda input_dict, **kw: input_dict["extra_indices_in_kvcache"]
+
+    lengths = torch.tensor([3, 4, 0], dtype=torch.int32)
+    expected = torch.tensor([[1, 5, 9, -1], [2, 4, 6, 8], [8, 0, -1, -1]], dtype=torch.int32)
+    swa = torch.tensor([[3, 1], [2, 0], [1, 0]], dtype=torch.int32)
+    cache = torch.empty(0, dtype=torch.bfloat16)
+    for order in ([2, 0, 1], [1, 2, 0]):
+        indices = expected.clone()
+        indices[:2, :3] = expected[:2, order]
+        original = indices.clone()
+        actual = backend._forward_flash_mla_decode(
+            q=torch.empty(3, 1, 512), swa_k_cache=cache, swa_page_indices=swa,
+            swa_topk_lengths=lengths.clamp_max(2), flashmla_metadata=None,
+            attn_sink=None, extra_k_cache=cache, extra_indices=indices,
+            extra_topk_lengths=lengths, compress_ratio=ratio, layer_id=2,
+            forward_batch=SimpleNamespace(forward_mode=mode),
+        )
+        assert torch.equal(actual, expected if ordered else original)
+        assert torch.equal(indices, original)
+
+
+@pytest.mark.parametrize("cp_size", [1, 8])
+def test_native_flashmla_decode_uses_gathered_rows(monkeypatch, cp_size):
     from hcu_sglang.utils.detection import is_hcu
     if not is_hcu() or not torch.cuda.is_available():
         pytest.skip("requires HCU")
@@ -190,6 +238,8 @@ def test_native_flashmla_decode_uses_gathered_rows(monkeypatch):
     monkeypatch.setenv(FLASH, "1")
     monkeypatch.setenv(NATIVE, "1")
     backend = object.__new__(attention.DeepseekV4AttnBackend)
+    backend.is_dsv41 = True
+    monkeypatch.setattr(attention, "get_parallel", lambda: SimpleNamespace(attn_cp_size=cp_size))
     for key, value in vars(options(model="deepseek_v41_text")).items():
         setattr(backend, key, value)
     backend.device = "cuda"

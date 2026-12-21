@@ -19,8 +19,8 @@ def build_active_pages_mask(
     max_pages: int,
 ) -> torch.Tensor:
     local_mask = torch.zeros(max_pages, dtype=torch.int32, device=indices.device)
-    valid = indices >= 0
-    safe_indices = torch.clamp(indices, min=0)
+    valid = (indices >= 0) & (indices < max_pages * page_size)
+    safe_indices = torch.clamp(indices, min=0, max=max_pages * page_size - 1)
     page_ids = torch.div(safe_indices, page_size, rounding_mode="floor")
     local_mask.index_put_(
         (page_ids.flatten().to(torch.long),),
@@ -92,13 +92,14 @@ def remap_indices_to_staging(
         selected_pages.numel(), dtype=torch.int32, device=indices.device
     )
 
-    valid = indices >= 0
-    safe_indices = torch.clamp(indices, min=0)
+    valid = (indices >= 0) & (indices < max_pages * page_size)
+    safe_indices = torch.clamp(indices, min=0, max=max_pages * page_size - 1)
     page_ids = torch.div(safe_indices, page_size, rounding_mode="floor")
     offsets = safe_indices - page_ids * page_size
     new_pages = page_map[page_ids.to(torch.long)].to(indices.dtype)
+    valid &= new_pages >= 0
     remapped = new_pages * page_size + offsets
-    return torch.where(valid, remapped, indices)
+    return torch.where(valid, remapped, torch.where(indices < 0, indices, -1))
 
 
 @torch.compile(dynamic=True)
@@ -112,10 +113,11 @@ def remap_page_table_to_staging(
         selected_pages.numel(), dtype=torch.int32, device=page_table.device
     )
 
-    valid = page_table >= 0
-    safe_pages = torch.clamp(page_table, min=0)
+    valid = (page_table >= 0) & (page_table < max_pages)
+    safe_pages = torch.clamp(page_table, min=0, max=max_pages - 1)
     remapped = page_map[safe_pages.to(torch.long)].to(page_table.dtype)
-    return torch.where(valid, remapped, page_table)
+    valid &= remapped >= 0
+    return torch.where(valid, remapped, torch.where(page_table < 0, page_table, -1))
 
 
 def active_pages_for_indices(

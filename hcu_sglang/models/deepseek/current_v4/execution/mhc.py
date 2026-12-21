@@ -47,12 +47,15 @@ from sglang.srt.model_executor.runner import compile_in_capture_mode
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_gfx95_supported, get_bool_env_var, is_hip, is_npu, is_xpu
-from hcu_sglang.utils.detection import is_hcu, is_hcu_native_fp8_supported
+from hcu_sglang.utils.detection import get_gcn_arch, is_hcu, is_hcu_native_fp8_supported
 
 _is_hcu = is_hcu()
 _use_lightop = get_bool_env_var("SGLANG_USE_LIGHTOP")
 _hc_mix_stats_opt = envs.SGLANG_HCU_HC_MIX_STATS_OPT.get()
 _use_hcu_hc_mix_stats = _is_hcu and _use_lightop and _hc_mix_stats_opt
+_use_hc_parts_project = _use_hcu_hc_mix_stats and get_bool_env_var(
+    "SGLANG_HCU_MHC_PREFILL_PROJECT", default="true"
+)
 _use_aiter_tilelang_mhc = get_bool_env_var(
     "SGLANG_ROCM_USE_AITER_TILELANG_MHC", default="false"
 )
@@ -364,9 +367,48 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
         and not is_batch_invariant_mode_enabled()
     ):
         parts, bf16_parts = hc.tf32_parts, hc.bf16_parts
+        rows = x_flat.shape[0]
+        unified = cfg.cp_prefill and get_bool_env_var("SGLANG_HCU_DSV41_UNIFIED_PREFILL")
         use_bf16x3 = (
-            envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.get() <= x_flat.shape[0] <= 65536
+            envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.get() <= rows <= 65536
+            and (
+                (not x.is_cuda and not unified)
+                or rows == 0
+                or rows >= 4096
+                or get_gcn_arch(x.device.index).split(":", 1)[0] == "gfx938"
+            )
         )
+        if (
+            use_bf16x3
+            and bf16_parts is not None
+            and unified
+            and x.is_cuda
+            and rows == 4096
+        ):
+            from sglang.srt.runtime_context import get_forward
+
+            if get_forward().is_extend_in_batch:
+                from .hcu_mhc_full_prefill import mix_stats as full_prefill_stats
+
+                stats = full_prefill_stats(hc, x_flat)
+                if stats is not None:
+                    return stats
+        if use_bf16x3 and bf16_parts is not None and _use_hc_parts_project:
+            from hcu_sglang.kernels.hc_parts_project import (
+                hc_parts_project,
+                supports_hc_parts_project,
+            )
+
+            if supports_hc_parts_project(x_flat, bf16_parts, cfg.mult):
+                return hc_parts_project(
+                    x_flat,
+                    bf16_parts,
+                    hc.scale,
+                    hc.base,
+                    cfg.sinkhorn_iters,
+                    cfg.rms_eps,
+                    cfg.eps,
+                )
         if parts is not None and (not use_bf16x3 or bf16_parts is not None):
             from lightop import (
                 hc_mix_stats_sinkhorn_bf16x3,
@@ -824,6 +866,23 @@ def run_attn_post(
         from hcu_sglang.kernels.mhc import hcu_mhc_mega_boundary
 
         pre, post_mix, comb = coefficients
+        if (
+            _use_hcu_hc_mix_stats
+            and hc.cfg.cp_prefill
+            and out.shape[0] == 4096
+            and next.norm_fusable
+            and not next.accepts_mxfp8
+            and get_bool_env_var("SGLANG_HCU_DSV41_UNIFIED_PREFILL")
+        ):
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            if not is_batch_invariant_mode_enabled():
+                from .hcu_mhc_full_prefill import boundary
+
+                result = boundary(next_hc, out, residual, pre, post_mix, comb)
+                if result is not None:
+                    updated, normalized, stats = result
+                    return HcState(updated, pre, HcNormed(normalized), stats)
         updated, normalized, stats = hcu_mhc_mega_boundary(
             out,
             residual,

@@ -57,6 +57,7 @@ class IndexerInputs:
     weights: torch.Tensor
     metadata: PagedIndexerMetadata
     request_ids: Optional[torch.Tensor] = None
+    native_int8: bool = False
 
     @property
     def num_rows(self) -> int:

@@ -382,7 +382,17 @@ def _forward_prefill_sparse(
     # q is (b, 1, h_q, d_qk); flash_mla_sparse_fwd takes (s_q, h_q, d_qk).
     q_flat = q.squeeze(1)
 
-    compact = self.is_dsv41 and core_attn_metadata.request_window_layout is None and compact_sparse_prefill_enabled(forward_batch)
+    compact = (
+        self.is_dsv41
+        and compact_sparse_prefill_enabled(forward_batch)
+        and (
+            core_attn_metadata.request_window_layout is None
+            or (
+                forward_batch.forward_mode.is_context_parallel_extend()
+                and is_cp_cache_layer_split_deepseek_v4_pool(token_to_kv_pool)
+            )
+        )
+    )
     cache = self.forward_metadata.sparse_prefill_cache
     if cache is not None and (getattr(cache, "compact_seq_lens_cpu", None) is not None) != compact:
         cache = None

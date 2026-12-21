@@ -21,6 +21,20 @@ def run_worker(server_args, gpu_id, tp_rank, pp_rank, dist_init_method=None):
     daemon = WeightCacheDaemon(server_args, gpu_id, tp_rank, pp_rank, dist_init_method)
     daemon.load()
     _await_cluster_ready_to_serve(timeout=resolving_view(server_args).weight_cache_timeout)
+    if getattr(daemon, "_hcu_dsv41_w4a8", False):
+        import torch
+        from sglang.srt.distributed.parallel_state import cleanup_dist_env_and_memory
+        from sglang.srt.weight_cache.daemon import current_platform, logger
+
+        current_platform.synchronize()
+        free_before, _ = torch.cuda.mem_get_info(gpu_id)
+        cleanup_dist_env_and_memory()
+        free_after, _ = torch.cuda.mem_get_info(gpu_id)
+        logger.info(
+            "[WeightCacheDaemon gpu=%d] Released loading runtime: %.2f GiB freed",
+            gpu_id,
+            (free_after - free_before) / (1 << 30),
+        )
     daemon.serve()
 
 

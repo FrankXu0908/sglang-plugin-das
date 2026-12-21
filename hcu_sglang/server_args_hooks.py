@@ -173,10 +173,23 @@ def handle_a2a_moe(result: Any, server_args: Any) -> Any:
     if not is_hcu():
         return result
 
+    from sglang.srt.arg_groups.model_override_base import model_config_of
     from sglang.srt.environ import envs
     from sglang.srt.model_executor.cuda_graph_config import Backend
+    from hcu_sglang.serve_defaults import is_glm53_channel_w4a8
 
     view = _resolving_view(server_args)
+    a2a = view.moe_a2a_backend
+    runner = view.moe_runner_backend
+    if (
+        getattr(a2a, "value", a2a) == "deepep"
+        and getattr(runner, "value", runner) == "auto"
+        and is_glm53_channel_w4a8(model_config_of(view).hf_config, view.model_path)
+    ):
+        _declare_values(
+            server_args, "hcu_sglang:glm53_w4a8_deepep", moe_runner_backend="deep_gemm"
+        )
+
     if (
         view.moe_a2a_backend == "megamoe"
         and envs.SGLANG_HCU_MEGA_MOE_RUNTIME.get().strip().lower() == "megamoe"

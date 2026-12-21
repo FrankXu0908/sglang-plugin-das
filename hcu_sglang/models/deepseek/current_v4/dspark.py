@@ -255,7 +255,12 @@ class DSparkAttention(MqaAttentionBase):
             fp8_input_quant_args = channelwise_fp8.rope_grouped_input(
                 o, self.freqs_cis, positions, self.n_local_groups, rd
             )
-        if fp8_input_quant_args is not None:
+        input_quant_args = None
+        if self.fuse_int8_small_ops and self._use_fast_kernel:
+            input_quant_args = channelwise_int8.rope_grouped_input(
+                o, self.freqs_cis, positions, self.n_local_groups, self.o_lora_rank, rd
+            )
+        if fp8_input_quant_args is not None or input_quant_args is not None:
             pass
         elif self._use_fast_kernel:
             fused_rope_inplace(
@@ -299,10 +304,14 @@ class DSparkAttention(MqaAttentionBase):
             )
         elif self.wo_a_int8:
             o = channelwise_int8.grouped(
-                o, self.wo_a, self.n_local_groups, self.o_lora_rank
+                o, self.wo_a, self.n_local_groups, self.o_lora_rank,
+                input_quant_args=input_quant_args,
+                quantize_output=(self.fuse_wo_b_int8 and o.dtype == torch.bfloat16
+                                 and not get_forward().sp_active),
             )
         elif self._use_fast_kernel:
-            o = _apply_wo_a_bf16_matmul(
+            from .execution.wo_a import apply_wo_a_bf16_matmul
+            o = apply_wo_a_bf16_matmul(
                 o,
                 wo_a,
                 is_decode=forward_batch.forward_mode.is_decode(),

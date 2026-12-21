@@ -89,9 +89,9 @@ def around_skip_flags(original, manager, info):
     return skip_kv, skip_state
 
 
-def around_send_extra(original, manager, req, indices, executor, info=None):
+def around_send_extra(original, manager, req, indices, executor, info=None, **kwargs):
     if not getattr(manager, "_hcu_glm_cp_state", False):
-        return original(manager, req, indices, executor, info)
+        return original(manager, req, indices, executor, info, **kwargs)
     from hcu_sglang.disagg.protocol import StateType, resolve_state_component_dst_index
 
     if info is None or info.dst_attn_tp_size != 1:
@@ -115,11 +115,14 @@ def around_send_extra(original, manager, req, indices, executor, info=None):
         retained = {StateType.MAMBA}
         if manager._hcu_glm_layer_split:
             retained.add(StateType.DSA)
-        indices = [
-            value if state_types[i] in retained else None
-            for i, value in enumerate(indices)
-        ]
-    return original(manager, req, indices, executor, info)
+        else:
+            kwargs.pop("dsa_chunk", None)
+        if indices is not None:
+            indices = [
+                value if state_types[i] in retained else None
+                for i, value in enumerate(indices)
+            ]
+    return original(manager, req, indices, executor, info, **kwargs)
 
 
 def register_hooks():

@@ -146,17 +146,10 @@ def transfer_worker(
                     kv_chunk.room,
                     registration_error,
                 )
-                self.record_failure(kv_chunk.room, registration_error)
-                self.update_status(kv_chunk.room, KVPoll.Failed)
-                for req in reqs_to_be_processed:
-                    if not req.is_dummy:
-                        self.sync_status_to_decode_endpoint(
-                            req.endpoint,
-                            req.dst_port,
-                            req.room,
-                            KVPoll.Failed,
-                            prefill_unique_rank,
-                        )
+                self.conclude_failure(
+                    bootstrap_room=kv_chunk.room,
+                    failure_reason=registration_error,
+                )
                 if self.enable_trace:
                     kv_chunk.trace_ctx.trace_slice_end(
                         MooncakeRequestStage.MOONCAKE_WORKER_SEND.stage_name,
@@ -443,14 +436,9 @@ def transfer_worker(
                                 f"dst_pages={dst_page_count}, slice={kv_chunk.index_slice}"
                             )
                             logger.error(failure_reason)
-                            self.record_failure(kv_chunk.room, failure_reason)
-                            self.update_status(kv_chunk.room, KVPoll.Failed)
-                            self.sync_status_to_decode_endpoint(
-                                req.endpoint,
-                                req.dst_port,
-                                req.room,
-                                KVPoll.Failed,
-                                prefill_unique_rank,
+                            self.conclude_failure(
+                                bootstrap_room=kv_chunk.room,
+                                failure_reason=failure_reason,
                             )
                             break
 
@@ -552,6 +540,7 @@ def transfer_worker(
                         )
                     if ret != 0:
                         self._poison_unsettled_send(kv_chunk.room)
+                        self._source_drain.poison(kv_chunk.room)
                         self._mark_session_failed_and_sync(
                             kv_chunk=kv_chunk,
                             req=req,
@@ -577,6 +566,7 @@ def transfer_worker(
                             # send also marks the room Failed.
                             if state_rc != 0:
                                 self._poison_unsettled_send(kv_chunk.room)
+                                self._source_drain.poison(kv_chunk.room)
                             if (
                                 self.request_status.get(
                                     kv_chunk.room, KVPoll.Failed
@@ -612,6 +602,7 @@ def transfer_worker(
                             # The aux write targets decode's metadata
                             # slot, which the deferred release also frees.
                             self._poison_unsettled_send(req.room)
+                            self._source_drain.poison(req.room)
                         polls.append(True if ret == 0 else False)
                         dst_ranks_infos.append((req.endpoint, req.dst_port))
 
@@ -719,8 +710,10 @@ def transfer_worker(
                     "Source drain is unknown for room %s; retaining resources",
                     kv_chunk.room,
                 )
-                self.record_failure(kv_chunk.room, str(e))
-                self.update_status(kv_chunk.room, KVPoll.Failed)
+                self.conclude_failure(
+                    bootstrap_room=kv_chunk.room,
+                    failure_reason=str(e),
+                )
             # The failed chunk's request will be surfaced as failed by
             # the normal transfer-failure path (update_status +
             # sync_status_to_decode_endpoint above); do not let a

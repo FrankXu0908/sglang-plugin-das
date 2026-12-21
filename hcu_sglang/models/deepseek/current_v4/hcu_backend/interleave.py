@@ -27,14 +27,15 @@ _HCU_GATHER_CHUNK_THRESHOLD_BYTES = 512 * 1024 * 1024
 _HCU_GATHER_CHUNK_BYTES = 64 * 1024 * 1024
 
 def _gather_interleaved_tensor_chunked(
-    x, cp_size, physical_rank_len, local_logical_len, total_tokens
+    x, cp_size, physical_rank_len, local_logical_len, total_tokens, *, output_buffer=None
 ):
     """Restore token order without a second full-size global output."""
     rows_per_chunk = max(
         1, _HCU_GATHER_CHUNK_BYTES // (cp_size * x.shape[1] * x.element_size())
     )
     rows_per_chunk = min(rows_per_chunk, physical_rank_len)
-    ordered = x.new_empty((physical_rank_len, cp_size, x.shape[1]))
+    ordered_shape = (physical_rank_len, cp_size, x.shape[1])
+    ordered = x.new_empty(ordered_shape) if output_buffer is None else output_buffer.view(*ordered_shape)
     with use_symmetric_memory(
         get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
     ):

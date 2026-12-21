@@ -30,15 +30,22 @@ def _dsv41_mqa_logits_budget_bytes(device_index: int, fraction: float, mem_fract
         guard = min(guard, int(total * max(0.0, 1.0 - mem_fraction_static) * fraction))
     return max(1, min(int(free * fraction), guard))
 
-def dsv41_mqa_logits_rows_per_chunk(*, num_rows: int, num_cols: int, device_index: int, reusable_workspace_bytes: int=0) -> Optional[int]:
-    """Opt-in LightOp dense FP32 row budget; num_cols includes native padding.
+def dsv41_mqa_logits_rows_per_chunk(
+    *,
+    num_rows: int,
+    num_cols: int,
+    device_index: int,
+    reusable_workspace_bytes: int = 0,
+    default_fraction: Optional[float] = None,
+) -> Optional[int]:
+    """LightOp dense FP32 row budget; num_cols includes native padding.
 
-    The V4.1 variable is independent of the DSA fraction. No device queries
-    occur with the variable unset, during capture, or for small matrices.
+    The V4.1 variable overrides the caller's default independently of DSA.
+    Skip device queries without either setting, during capture, or for small matrices.
     A one-row minimum is not a hard bound on total process/scratch memory.
     """
     name = 'SGLANG_DSV41_PAGED_MQA_LOGITS_FREE_MEM_FRACTION'
-    raw = os.environ.get(name)
+    raw = os.environ.get(name, default_fraction)
     if raw is None:
         return None
     try:

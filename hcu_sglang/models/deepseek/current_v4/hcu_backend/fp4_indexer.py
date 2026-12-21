@@ -292,7 +292,24 @@ def gather_fp4_index_k(cache: torch.Tensor, slots: torch.Tensor, *, page_size: i
     return (payload.view(torch.int8), scales)
 
 @triton.jit
-def _index_k_rope_pack_kernel(X, F, Pos, Payload, Scale, Cache, Loc, F_STRIDE: tl.constexpr, HEADS: tl.constexpr, RD: tl.constexpr, INDEXED: tl.constexpr, STORE_CACHE: tl.constexpr, PAGE_SIZE: tl.constexpr, CACHE_STRIDE: tl.constexpr, AMAX_FLOOR: tl.constexpr):
+def _index_k_rope_pack_kernel(
+    X,
+    F,
+    Pos,
+    Payload,
+    Scale,
+    Cache,
+    Loc,
+    F_STRIDE: tl.constexpr,
+    HEADS: tl.constexpr,
+    RD: tl.constexpr,
+    INDEXED: tl.constexpr,
+    STORE_CACHE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    CACHE_STRIDE: tl.constexpr,
+    AMAX_FLOOR: tl.constexpr,
+    NATIVE_ROPE: tl.constexpr = False,
+):
     row = tl.program_id(0)
     token = row // HEADS
     frow = tl.load(Pos + token) if INDEXED else token
@@ -300,41 +317,60 @@ def _index_k_rope_pack_kernel(X, F, Pos, Payload, Scale, Cache, Loc, F_STRIDE: t
     value = tl.load(X + row * 128 + offsets).to(tl.float32)
     tail = offsets >= 128 - RD
     pair = (offsets - (128 - RD)) // 2
-    imaginary = offsets % 2 == 1
+    imaginary = (offsets % 2) == 1
     real = tl.load(X + row * 128 + 128 - RD + 2 * pair, tail, 0).to(tl.float32)
     imag = tl.load(X + row * 128 + 128 - RD + 2 * pair + 1, tail, 0).to(tl.float32)
     fr = tl.load(F + frow * F_STRIDE + 2 * pair, tail, 1.0)
     fi = tl.load(F + frow * F_STRIDE + 2 * pair + 1, tail, 0.0)
-    rotated = tl.where(imaginary, real * fi + imag * fr, real * fr - imag * fi)
+    if NATIVE_ROPE:
+        # Match the deployed AOT: separate real products, FMA for the imaginary sum.
+        rotated = tl.where(
+            imaginary, tl.fma(imag, fr, real * fi), real * fr - imag * fi
+        )
+    else:
+        rotated = tl.where(imaginary, real * fi + imag * fr, real * fr - imag * fi)
     value = tl.where(tail, rotated.to(tl.bfloat16).to(tl.float32), value)
+
     blocks = tl.reshape(value, (4, 32))
     amax = tl.maximum(tl.max(tl.abs(blocks), 1), AMAX_FLOOR) * (1.0 / 6.0)
     bits = amax.to(tl.int32, bitcast=True)
-    exponent = (bits >> 23 & 255) + (bits & 8388607 != 0).to(tl.int32)
+    exponent = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
     fake_scale = (exponent << 23).to(tl.float32, bitcast=True)
     scaled = tl.minimum(tl.maximum(blocks / fake_scale[:, None], -6.0), 6.0)
     magnitude = tl.abs(scaled)
     step = tl.where(magnitude < 2.0, 0.5, tl.where(magnitude < 4.0, 1.0, 2.0))
     sign = tl.where(scaled > 0, 1.0, tl.where(scaled < 0, -1.0, 0.0))
     rounded = libdevice.rint(magnitude / step) * step * sign
+    # Preserve the BF16 intermediate before recomputing the indexer scale.
     dequantized = (rounded * fake_scale[:, None]).to(tl.bfloat16).to(tl.float32)
     pack_amax = tl.max(tl.abs(dequantized), 1)
-    pack_exponent = _ceil_ue8m0_exp(tl.maximum(pack_amax / 6.0, 0.0001))
+    pack_exponent = _ceil_ue8m0_exp(tl.maximum(pack_amax / 6.0, 1.0e-4))
     pack_scale = (pack_exponent << 23).to(tl.float32, bitcast=True)
     codes = _fp4_e2m1_code_rne(dequantized / pack_scale[:, None])
-    (low, high) = tl.split(tl.reshape(codes, (64, 2)))
-    payload = low | high << 4
-    sf = tl.sum(pack_exponent.to(tl.uint32) << tl.arange(0, 4) * 8, 0)
+    low, high = tl.split(tl.reshape(codes, (64, 2)))
+    payload = low | (high << 4)
+    sf = tl.sum(pack_exponent.to(tl.uint32) << (tl.arange(0, 4) * 8), 0)
     byte_offsets = tl.arange(0, 64)
     if STORE_CACHE:
         location = tl.load(Loc + token)
+        # Slot 0 is the reserved dummy row. Prefill ratio-2 batches also use
+        # it for an incomplete final group, so the fused writer must preserve
+        # the same no-publish behavior as the reference cache writer.
         valid = location > 0
         location = tl.maximum(location, 0)
         page = location // PAGE_SIZE
         slot = location % PAGE_SIZE
-        tl.store(Cache + page * CACHE_STRIDE + slot * 64 + byte_offsets, payload, mask=valid)
-        scale_bytes = sf >> tl.arange(0, 4) * 8 & 255
-        tl.store(Cache + page * CACHE_STRIDE + PAGE_SIZE * 64 + slot * 4 + tl.arange(0, 4), scale_bytes, mask=valid)
+        tl.store(
+            Cache + page * CACHE_STRIDE + slot * 64 + byte_offsets,
+            payload,
+            mask=valid,
+        )
+        scale_bytes = (sf >> (tl.arange(0, 4) * 8)) & 0xFF
+        tl.store(
+            Cache + page * CACHE_STRIDE + PAGE_SIZE * 64 + slot * 4 + tl.arange(0, 4),
+            scale_bytes,
+            mask=valid,
+        )
     else:
         tl.store(Payload + row * 64 + byte_offsets, payload)
         tl.store(Scale + row, sf)

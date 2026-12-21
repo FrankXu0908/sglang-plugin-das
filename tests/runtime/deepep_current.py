@@ -86,7 +86,7 @@ class DeepEPCurrentTests(unittest.TestCase):
         from sglang.srt.plugins.hook_registry import HookRegistry
         import sglang.srt.layers.moe.token_dispatcher.deepep as native
         HookRegistry.reset();D.register_hooks();HookRegistry.apply_hooks()
-        layer=object.__new__(native.DeepEPDispatcher);layer.deepep_mode=D.DeepEPMode.AUTO;layer._normal_dispatcher=object();layer._low_latency_dispatcher=object()
+        layer=object.__new__(native.DeepEPDispatcher);layer.deepep_mode=D.DeepEPMode.AUTO;layer._normal_dispatcher=object();layer._low_latency_dispatcher=object();layer._active_dispatcher=None
         with patch.object(D,'get_is_extend_in_batch',return_value=True):self.assertIs(layer._get_impl(),layer._normal_dispatcher)
         with patch.object(D,'get_is_extend_in_batch',return_value=False):self.assertIs(layer._get_impl(),layer._low_latency_dispatcher)
         self.assertIs(D.DeepEPLLDispatchOutput,native.DeepEPLLDispatchOutput)

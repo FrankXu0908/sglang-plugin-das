@@ -14,7 +14,7 @@ from sglang.srt.managers.schedule_batch import MM_PAD_SHIFT_VALUE
 def _provider():
     try:
         from lightop.engram import engram_hash_ids_hcu
-    except (ImportError, AttributeError):
+    except (ImportError, AttributeError, OSError):
         return None, False
     try:
         block = signature(engram_hash_ids_hcu).parameters.get("block")

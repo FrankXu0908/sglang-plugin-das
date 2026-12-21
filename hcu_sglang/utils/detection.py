@@ -34,6 +34,22 @@ def _detection_arch(*, require_arch=False):
     return properties.gcnArchName if require_arch else getattr(properties, "gcnArchName", "")
 
 
+def has_visible_device() -> bool:
+    """Whether a card can be reached from this process.
+
+    SGLang starts its detokenizer workers, its detokenizer router and a
+    data-parallel controller with no kernel to run. Where the cards are hidden
+    from such a process (the adapter's ``HCU_SGLANG_CPU_WORKER_ISOLATION=1``),
+    the plugin's registrations have nothing to bind and their import-time
+    device probes fail. What cannot be told counts as visible: the caller then
+    registers as before and fails as before.
+    """
+    try:
+        return torch.cuda.device_count() > 0
+    except Exception:
+        return True
+
+
 @lru_cache(maxsize=1)
 def is_hcu() -> bool:
     if getattr(torch.version, "hip", None) is None:

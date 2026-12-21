@@ -46,6 +46,7 @@ _GLM53_BASE = {
     "SGLANG_ROCM_USE_AITER_MOE": "0",
     "ALLREDUCE_STREAM_WITH_COMPUTE": "1",
     "SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT": "120",
+    "SGLANG_DISABLE_DSA_INDEXER_FUSION": "1",
 }
 
 _FLASH_DEFAULTS = {
@@ -64,6 +65,23 @@ _FLASH_DEFAULTS = {
 }
 
 
+def _read_model_config(model_path):
+    if not model_path:
+        return {}
+    try:
+        return json.loads((Path(model_path) / "config.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _glm53_quantization(config):
+    text = config.get("text_config") or config
+    if not isinstance(text, dict):
+        return {}
+    return (config.get("quantization_config") or text.get("quantization_config")
+            or config.get("compression_config") or text.get("compression_config") or {})
+
+
 def _glm53_family(config, args):
     if not isinstance(config, dict):
         return None
@@ -78,8 +96,7 @@ def _glm53_family(config, args):
             return None
     elif model_type != "glm_moe_dsa" or shape != (6144, 256) or text.get("num_hidden_layers") != 78:
         return None
-    quant = (config.get("quantization_config") or text.get("quantization_config")
-             or config.get("compression_config") or text.get("compression_config") or {})
+    quant = _glm53_quantization(config)
     if not isinstance(quant, dict):
         return None
     method = quant.get("quant_method") or _option(args, "--quantization")
@@ -115,6 +132,29 @@ def _glm53_family(config, args):
     if ("int", 4) in formats and formats <= {("int", 4), ("int", 8)}:
         return "glm53-flash-w4a8" if flash else "glm53-w4a8"
     return None
+
+
+def is_glm53_channel_w4a8(hf_config, model_path):
+    config = hf_config
+    if hasattr(config, "to_dict"):
+        config = config.to_dict()
+    elif config is not None and not isinstance(config, dict):
+        config = vars(config)
+    if not config or not _glm53_quantization(config):
+        config = _read_model_config(model_path)
+    if _glm53_family(config, ()) != "glm53-w4a8":
+        return False
+    architectures = config.get("architectures")
+    if architectures and architectures[0] != "GlmMoeDsaForCausalLM":
+        return False
+    quant = _glm53_quantization(config)
+    return quant.get("format", "pack-quantized") == "pack-quantized" and all(
+        group["weights"].get("symmetric", True)
+        and group["weights"].get("actorder") is None
+        and group["input_activations"].get("symmetric", True)
+        for group in quant["config_groups"].values()
+        if group["weights"]["num_bits"] == 4
+    )
 
 
 def _glm53_defaults(family, args):
@@ -223,12 +263,7 @@ def apply_glm53_serve_defaults(argv=None):
     model_path = _option(args, "--model-path")
     if not model_path and args[:1] == ["serve"] and len(args) > 1 and not args[1].startswith("-"):
         model_path = args[1]
-    if not model_path:
-        return {}
-    try:
-        config = json.loads((Path(model_path) / "config.json").read_text())
-    except (OSError, ValueError):
-        return {}
+    config = _read_model_config(model_path)
     family = _glm53_family(config, args)
     if not family:
         return {}

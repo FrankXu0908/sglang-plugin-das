@@ -17,6 +17,9 @@
 
 from __future__ import annotations
 
+import inspect
+from functools import lru_cache
+from sglang.srt.utils.custom_op import register_custom_op
 import logging
 import math
 from dataclasses import dataclass, field
@@ -873,6 +876,186 @@ def resolve_routing_inputs(
     return num_token_non_padded, expert_location_dispatch_info
 
 
+
+@lru_cache(maxsize=1)
+def _load_hcu_bf16_mega_gate_op() -> Optional[Callable]:
+    """Resolve the public MoE API once; older wheels keep the existing router."""
+    try:
+        from lightop.moe import bf16_mega_gate_hcu
+    except ImportError:
+        return None
+    # Older wheels expose only the two-result DeepGEMM convention. Probe
+    # the needed keyword capabilities instead of a numeric API version.
+    try:
+        parameters = inspect.signature(bf16_mega_gate_hcu).parameters
+    except (TypeError, ValueError):
+        return None
+    if not {"return_logits", "renormalize", "apply_scale"}.issubset(parameters):
+        return None
+    return bf16_mega_gate_hcu
+
+
+def _hcu_mega_gate_dispatch_supported(info) -> bool:
+    if info is None:
+        return not is_expert_remapping_enabled()
+    moe = get_exec().moe
+    mapping = info.partial_logical_to_rank_dispatch_physical_map
+    return (
+        not moe.enable_eplb
+        and moe.ep_num_redundant_experts == 0
+        and info.ep_dispatch_algorithm == "static"
+        and mapping is not None
+    )
+
+
+def _hcu_mega_gate_remap_ids(
+    topk_ids, info, valid_token_mask, num_token_non_padded=None
+):
+    # Mega Gate emits valid logical IDs or -1; restore -1 after remapping.
+    if info is None:
+        return topk_ids
+    if (
+        info.ep_dispatch_algorithm == "static"
+        and num_token_non_padded is not None
+        and num_token_non_padded.device == topk_ids.device
+        and num_token_non_padded.dtype in (torch.int32, torch.int64)
+        and num_token_non_padded.numel() == 1
+        and num_token_non_padded.is_contiguous()
+    ):
+        # The batch builds valid_token_mask as arange(M) < this same count.
+        # Mega Gate emits only valid logical IDs or -1. The existing compiled
+        # gather safely wraps -1 and restores the final -1 padding sentinel.
+        return _topk_ids_postprocess_torch(
+            topk_ids, info, num_token_non_padded,
+            output_int64=topk_ids.dtype == torch.int64,
+        )
+    valid = valid_token_mask[:, None]
+    safe_ids = torch.where(valid, topk_ids, 0)
+    physical_ids = topk_ids_logical_to_physical(safe_ids, info)
+    return torch.where(valid, physical_ids, -1)
+
+
+def _fake_hcu_bf16_static_mega_gate(x, weight, bias, topk, renormalize,
+                                 scale, apply_scale, mask, physical_map):
+    return _fake_hcu_bf16_mega_gate(
+        x, weight, bias, topk, renormalize, scale, apply_scale, mask,
+        logits_dtype=torch.bfloat16,
+    )
+
+
+@register_custom_op(mutates_args=[], fake_impl=_fake_hcu_bf16_static_mega_gate)
+def hcu_bf16_static_mega_gate(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, topk: int,
+    renormalize: bool, scale: float, apply_scale: bool, mask: torch.Tensor,
+    physical_map: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    op = _load_hcu_bf16_mega_gate_op()
+    ids, weights, logits = op(
+        x, weight, num_topk=topk, use_shared_as_routed=False,
+        num_shared_experts=0, routed_scaling_factor=scale, ep_rank=0,
+        scoring_func="sqrtsoftplus", mask=mask, bias=bias,
+        to_physical_map=physical_map, return_logits=True,
+        renormalize=renormalize, apply_scale=apply_scale,
+        logits_dtype=torch.bfloat16,
+    )
+    return weights, ids, logits
+
+
+def _hcu_mega_gate_inputs_supported(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    valid_token_mask: torch.Tensor,
+    top_k: int,
+) -> bool:
+    """Check the native tensor contract before choosing fusion over fallback."""
+    if not (
+        x.is_cuda
+        and x.ndim == 2
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.ndim == 2
+        and weight.shape[1] == x.shape[1]
+        and weight.dtype == x.dtype
+        and weight.device == x.device
+        and weight.is_contiguous()
+        and bias is not None
+        and bias.shape == (weight.shape[0],)
+        and bias.dtype == torch.float32
+        and bias.device == x.device
+        and bias.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+        and bias.data_ptr() % 32 == 0
+        and valid_token_mask.shape == (x.shape[0],)
+        and valid_token_mask.dtype == torch.bool
+        and valid_token_mask.device == x.device
+        and valid_token_mask.is_contiguous()
+    ):
+        return False
+    # Accept LightOp's supported shapes, independent of
+    # device marketing names or previously benchmarked token counts.
+    m, hidden = x.shape
+    experts = weight.shape[0]
+    if not (
+        hidden > 0
+        and hidden % 256 == 0
+        and 0 < experts <= 512
+        and experts % 4 == 0
+        and 0 < top_k <= min(experts, 32)
+        and max(m * hidden, hidden * experts, m * experts) <= 2**31 - 1
+    ):
+        return False
+    return True
+
+
+def _fake_hcu_bf16_mega_gate(
+    x, weight, bias, topk, renormalize, scale, apply_scale, mask, *,
+    logits_dtype=torch.float32,
+):
+    return (
+        x.new_empty((x.shape[0], topk), dtype=torch.float32),
+        x.new_empty((x.shape[0], topk), dtype=torch.int64),
+        x.new_empty((x.shape[0], weight.shape[0]), dtype=logits_dtype),
+    )
+
+
+@register_custom_op(mutates_args=[], fake_impl=_fake_hcu_bf16_mega_gate)
+def hcu_bf16_mega_gate(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    scale: float,
+    apply_scale: bool,
+    mask: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    op = _load_hcu_bf16_mega_gate_op()
+    if op is None:
+        raise RuntimeError("HCU BF16 mega gate requires lightop.moe.bf16_mega_gate_hcu with logits support")
+
+    # Preserve DeepInfer/DeepGEMM's IDs-first convention at the public API,
+    # then adapt to StandardTopKOutput without another GEMM or copy.
+    ids, weights, logits = op(
+        x,
+        weight,
+        num_topk=topk,
+        use_shared_as_routed=False,
+        num_shared_experts=0,
+        routed_scaling_factor=scale,
+        ep_rank=0,  # Unused when shared-as-routed and physical mapping are disabled.
+        scoring_func="sqrtsoftplus",
+        mask=mask,
+        bias=bias,
+        return_logits=True,
+        renormalize=renormalize,
+        apply_scale=apply_scale,
+    )
+    return weights, ids, logits
+
+
+
 class TopK(N.TopK):
     """
     Parameters:
@@ -1015,6 +1198,136 @@ class TopK(N.TopK):
         else:
             output_format = TopKOutputFormat.STANDARD
         self.topk_config.output_format = output_format
+
+
+    def forward_hcu_mega_gate(
+        self,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        valid_token_mask: Optional[torch.Tensor],
+        expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
+        num_token_non_padded: Optional[torch.Tensor] = None,
+    ) -> Optional[StandardTopKOutput]:
+        """Try fused GEMM + routing; None selects the existing router.
+
+        The batch prepares its mask once before the layer loop. LightOp emits
+        INT64 logical IDs (-1 for padding) and zero padded weights in the kernel.
+        Static layouts are remapped before recording or dispatching these IDs.
+        V4.1's fused_gate_packed_ids preference only applies to CUDA/FlashInfer;
+        this HCU/DeepEP path returns standard IDs regardless of that preference.
+        """
+        if not (
+            _is_hcu
+            and _use_lightop
+            and envs.SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE.get()
+            and valid_token_mask is not None
+        ):
+            return None
+        if not self._hcu_mega_gate_routing_supported(expert_location_dispatch_info):
+            return None
+        config = self.topk_config
+        x, bias = hidden_states, config.correction_bias
+        if not _hcu_mega_gate_inputs_supported(
+            x, weight, bias, valid_token_mask, config.top_k
+        ):
+            return None
+        if expert_location_dispatch_info is not None:
+            mapping = expert_location_dispatch_info.partial_logical_to_rank_dispatch_physical_map
+            if not (
+                mapping.shape == (weight.shape[0],)
+                and mapping.device == x.device
+                and mapping.dtype in (torch.int32, torch.int64)
+                and mapping.is_contiguous()
+                and expert_location_dispatch_info.num_physical_experts == weight.shape[0]
+            ):
+                return None
+        # The formal LightOp API rounds before scoring, matching the
+        # original BF16-output gate GEMM, and can emit static physical IDs.
+        op = _load_hcu_bf16_mega_gate_op()
+        if op is not None and {"logits_dtype", "to_physical_map"}.issubset(inspect.signature(op).parameters):
+            if tuple(weight.shape) == (384, 5120) and config.top_k == 6:
+                props = torch.cuda.get_device_properties(x.device)
+                supported = (props.gcnArchName.split(":")[0] == "gfx936"
+                             and props.multi_processor_count == 80)
+                if supported and expert_location_dispatch_info is not None:
+                    key = (mapping.data_ptr(), mapping._version, str(mapping.device))
+                    cached = getattr(self, "_hcu_static_physical_map", None)
+                    if cached is None or cached[0] != key:
+                        if torch.cuda.is_current_stream_capturing():
+                            raise RuntimeError("Warm static Mega Gate mapping before capture")
+                        if sorted(mapping.cpu().tolist()) != list(range(weight.shape[0])):
+                            return None
+                        cached = (key, mapping, mapping.to(dtype=torch.int64))
+                        self._hcu_static_physical_map = cached
+                    return StandardTopKOutput(*hcu_bf16_static_mega_gate(
+                        x, weight, bias, config.top_k, config.renormalize,
+                        config.routed_scaling_factor,
+                        config.apply_routed_scaling_factor_on_output,
+                        valid_token_mask, cached[2],
+                    ))
+        if _load_hcu_bf16_mega_gate_op() is None:
+            return None
+        output = StandardTopKOutput(
+            *hcu_bf16_mega_gate(
+                x,
+                weight,
+                bias,
+                config.top_k,
+                config.renormalize,
+                config.routed_scaling_factor,
+                config.apply_routed_scaling_factor_on_output,
+                valid_token_mask,
+            )
+        )
+
+        return output._replace(
+            topk_ids=_hcu_mega_gate_remap_ids(
+                output.topk_ids, expert_location_dispatch_info, valid_token_mask,
+                num_token_non_padded,
+            )
+        )
+
+    def _hcu_mega_gate_routing_supported(self, expert_location_dispatch_info=None) -> bool:
+        """Keep mutable routing settings and runtime overrides live."""
+        config = self.topk_config
+        if (
+            config.scoring_func != "sqrtsoftplus"
+            or not config.sqrtsoftplus_log1p
+            or config.use_grouped_topk
+            or config.num_shared_topk_slots != 0
+            or config.custom_routing_function is not None
+            or config.torch_native
+            or config.output_format not in (None, TopKOutputFormat.STANDARD)
+            or self.enable_waterfill
+            or config.routed_scaling_factor is None
+            or not math.isfinite(config.routed_scaling_factor)
+            or get_exec().deterministic.enable_deterministic_inference
+            or not _hcu_mega_gate_dispatch_supported(expert_location_dispatch_info)
+            or _use_aiter
+            or _skip_hip_pad_mask
+            or not get_moe_a2a_backend().is_deepep()
+            or not (get_moe_runner_backend().is_deep_gemm() or _use_deepgemm_moe)
+            or any(
+                flag.get()
+                for flag in (
+                    envs.SGLANG_SIMULATE_UNIFORM_EXPERTS,
+                    envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS,
+                    envs.SGLANG_SIMULATED_EXPERT_BALANCE,
+                )
+            )
+        ):
+            return False
+        return True
+
+    def record_mega_gate_output(self, output: StandardTopKOutput) -> None:
+        # Keep these hooks at the original TopK site, after shared experts have
+        # been scheduled. IDs are already physical and padding is finalized.
+        capture_routed_experts_if_allowed(
+            self.topk_config, self.layer_id, output.topk_ids
+        )
+        get_global_expert_distribution_recorder().on_select_experts(
+            topk_ids=output.topk_ids
+        )
 
     def _apply_waterfill(self, topk_output: TopKOutput, num_tokens: int) -> TopKOutput:
         if self.enable_waterfill and self.waterfill_balancer is None:
@@ -3010,6 +3323,8 @@ def _post_process_topk_ids(
     num_token_non_padded: Optional[torch.Tensor] = None,
     expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
     padded_rows_masked: bool = False,
+    *,
+    shared_experts_already_appended: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     num_shared_topk_slots = topk_config.num_shared_topk_slots
     use_per_rank_shared_slots = has_per_rank_fused_shared_slots(num_shared_topk_slots)
@@ -3024,8 +3339,15 @@ def _post_process_topk_ids(
     _gate_appended = (
         router_wrote_shared_cols and _use_aiter and not use_per_rank_shared_slots
     )
+    has_preappended_shared_columns = (
+        num_shared_topk_slots > 0
+        and topk_ids.shape[-1] == topk_config.top_k
+        and (shared_experts_already_appended or get_moe_a2a_backend().is_megamoe())
+    )
     routed_topk_ids = (
-        topk_ids[:, :-num_shared_topk_slots] if _gate_appended else topk_ids
+        topk_ids[:, :-num_shared_topk_slots]
+        if _gate_appended or has_preappended_shared_columns
+        else topk_ids
     )
     capture_routed_experts_if_allowed(topk_config, layer_id, routed_topk_ids)
     recorder_topk_ids = None
@@ -3034,6 +3356,10 @@ def _post_process_topk_ids(
         and _use_aiter
         and topk_ids.shape[-1] < topk_config.top_k
     )
+    shared_topk_ids = None
+    if has_preappended_shared_columns:
+        shared_topk_ids = topk_ids[:, -num_shared_topk_slots:]
+        topk_ids = routed_topk_ids
     _fold_pad_into_append = False
     recorder_was_fused = False
     # HCU W8A8 deployments can select DeepGEMM through the legacy env while
@@ -3052,9 +3378,7 @@ def _post_process_topk_ids(
         if expert_location_dispatch_info is not None
         else None
     )
-    lp_has_shared_cols = _gate_appended or (
-        use_per_rank_shared_slots and not _use_aiter
-    )
+    lp_has_shared_cols = shared_topk_ids is None and router_wrote_shared_cols
     lp_routed_ids = (
         topk_ids[:, :-num_shared_topk_slots] if lp_has_shared_cols else topk_ids
     )
@@ -3119,7 +3443,7 @@ def _post_process_topk_ids(
             if lp_has_shared_cols:
                 recorder_topk_ids = dispatched_ids
             _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
-        elif router_wrote_shared_cols:
+        elif lp_has_shared_cols:
             # Shared IDs are outside EPLB's routed-expert table for both global
             # and per-rank layouts, so remap only routed columns.
             shared_cols = topk_ids[:, -num_shared_topk_slots:]
@@ -3247,7 +3571,7 @@ def _post_process_topk_ids(
         # second zeroing here would be redundant (zeroing is idempotent).
 
     elif not hip_fused_remap_and_pad:
-        if num_shared_topk_slots > 0:
+        if lp_has_shared_cols:
             shared_cols = topk_ids[:, -num_shared_topk_slots:]
             routed_cols = topk_ids_logical_to_physical(
                 topk_ids[:, :-num_shared_topk_slots], expert_location_dispatch_info
@@ -3263,8 +3587,13 @@ def _post_process_topk_ids(
 
     if recorder_topk_ids is None and not recorder_was_fused:
         recorder_topk_ids = (
-            topk_ids[:, :-num_shared_topk_slots] if _gate_appended else topk_ids
+            topk_ids[:, :-num_shared_topk_slots]
+            if _gate_appended and shared_topk_ids is None
+            else topk_ids
         )
+
+    if shared_topk_ids is not None:
+        topk_ids = torch.cat([topk_ids, shared_topk_ids], dim=-1)
 
     if _aiter_append and use_per_rank_shared_slots:
         # Fused path: append shared experts AND apply the per-rank shared-slot
@@ -3545,7 +3874,7 @@ def select_experts(
                 hidden_states=hidden_states,
                 gating_output=router_logits,
                 correction_bias=correction_bias,
-                topk=num_routed_topk,
+                topk=top_k_for_gate,
                 renormalize=renormalize,
                 num_expert_group=num_expert_group,
                 topk_group=topk_group,

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import msgspec
 import torch
 import triton
@@ -16,6 +18,8 @@ def _copy_packed_rows(
     dst,
     src_loc,
     dst_loc,
+    valid,
+    VALID_STRIDE: tl.constexpr,
     SRC_STRIDE: tl.constexpr,
     DST_STRIDE: tl.constexpr,
     SRC_LOC_STRIDE: tl.constexpr,
@@ -26,6 +30,9 @@ def _copy_packed_rows(
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
+    if valid is not None:
+        if not tl.load(valid + row * VALID_STRIDE):
+            return
     source = tl.load(src_loc + row * SRC_LOC_STRIDE).to(tl.int64)
     target = tl.load(dst_loc + row * DST_LOC_STRIDE).to(tl.int64)
     col = tl.arange(0, BLOCK)
@@ -51,12 +58,14 @@ def _copy_packed_rows(
     )
 
 
-def copy_packed_rows(src, dst, src_loc, dst_loc, *, page_size, layout):
+def copy_packed_rows(src, dst, src_loc, dst_loc, *, page_size, layout, valid=None):
     _copy_packed_rows[(src_loc.numel(),)](
         src,
         dst,
         src_loc,
         dst_loc,
+        valid,
+        valid.stride(0) if valid is not None else 0,
         src.stride(0),
         dst.stride(0),
         src_loc.stride(0),
@@ -78,6 +87,7 @@ def _commit_packed_rows(
     req,
     pos,
     keep,
+    n_rows,
     SRC_STRIDE: tl.constexpr,
     DST_STRIDE: tl.constexpr,
     PAGE: tl.constexpr,
@@ -85,38 +95,46 @@ def _commit_packed_rows(
     DATA: tl.constexpr,
     SCALE: tl.constexpr,
     BLOCK: tl.constexpr,
+    ROWS_PER_BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    if tl.load(keep + row):
-        source = tl.load(src_loc + row).to(tl.int64)
-        position = tl.load(pos + row).to(tl.int64)
-        target = tl.load(req + row).to(tl.int64) * CAPACITY + position % CAPACITY
-        col = tl.arange(0, BLOCK)
-        source_offset = tl.where(
-            col < DATA,
-            (source % PAGE) * DATA + col,
-            PAGE * DATA + (source % PAGE) * SCALE + col - DATA,
-        )
-        target_offset = tl.where(
-            col < DATA,
-            (target % PAGE) * DATA + col,
-            PAGE * DATA + (target % PAGE) * SCALE + col - DATA,
-        )
-        value = tl.load(
-            src + source // PAGE * SRC_STRIDE + source_offset,
-            mask=col < DATA + SCALE,
-            other=0,
-        )
-        tl.store(
-            dst + target // PAGE * DST_STRIDE + target_offset,
-            value,
-            mask=col < DATA + SCALE,
-        )
-        tl.store(tags + target, position)
+    base = tl.program_id(0) * ROWS_PER_BLOCK
+    col = tl.arange(0, BLOCK)
+    for r in range(ROWS_PER_BLOCK):
+        row = base + r
+        if row < n_rows:
+            if tl.load(keep + row):
+                source = tl.load(src_loc + row).to(tl.int64)
+                position = tl.load(pos + row).to(tl.int64)
+                target = tl.load(req + row).to(tl.int64) * CAPACITY + position % CAPACITY
+                source_offset = tl.where(
+                    col < DATA,
+                    (source % PAGE) * DATA + col,
+                    PAGE * DATA + (source % PAGE) * SCALE + col - DATA,
+                )
+                target_offset = tl.where(
+                    col < DATA,
+                    (target % PAGE) * DATA + col,
+                    PAGE * DATA + (target % PAGE) * SCALE + col - DATA,
+                )
+                value = tl.load(
+                    src + source // PAGE * SRC_STRIDE + source_offset,
+                    mask=col < DATA + SCALE,
+                    other=0,
+                )
+                tl.store(
+                    dst + target // PAGE * DST_STRIDE + target_offset,
+                    value,
+                    mask=col < DATA + SCALE,
+                )
+                tl.store(tags + target, position)
 
 
 def commit_packed_rows(src, dst, tags, window, *, page_size, capacity, layout):
-    _commit_packed_rows[(window.write_loc.numel(),)](
+    n_rows = window.write_loc.numel()
+    if n_rows == 0:
+        return
+    rows_per_block = 32
+    _commit_packed_rows[(triton.cdiv(n_rows, rows_per_block),)](
         src,
         dst,
         tags,
@@ -124,6 +142,7 @@ def commit_packed_rows(src, dst, tags, window, *, page_size, capacity, layout):
         window.req,
         window.pos,
         window.commit_mask,
+        n_rows,
         src.stride(0),
         dst.stride(0),
         page_size,
@@ -131,6 +150,7 @@ def commit_packed_rows(src, dst, tags, window, *, page_size, capacity, layout):
         layout.data_bytes,
         layout.scale_bytes,
         triton.next_power_of_2(layout.bytes_per_token),
+        rows_per_block,
         num_warps=4,
     )
 
@@ -159,6 +179,7 @@ def around_window_layout(
     floor=None,
     num_groups=None,
     padded_rows=None,
+    history_free=False,
     **kwargs,
 ):
     if kwargs:
@@ -174,14 +195,33 @@ def around_window_layout(
             padded_rows=padded_rows,
             **kwargs,
         )
-    layout = original(
-        req,
-        pos,
-        window=window,
-        capacity=capacity,
-        floor=floor,
-        num_groups=num_groups,
-    )
+    if _IS_HCU and history_free and pos.numel():
+        from sglang.srt.mem_cache.dsv41_request_window import WindowLayout, _first_row_offsets
+
+        req, pos = req.long(), pos.long()
+        n = pos.numel()
+        _, first, last = _first_row_offsets(req)
+        rows = torch.arange(n, device=pos.device)
+        back = torch.arange(window, device=pos.device)
+        locations = rows[:, None] - back
+        valid = locations >= first[:, None]
+        if floor is not None:
+            valid &= pos[:, None] - back >= floor[:, None]
+        empty = pos[:0]
+        layout = WindowLayout(
+            req, pos, rows.int(), locations.masked_fill(~valid, -1).int(),
+            valid.sum(-1, dtype=torch.int32), empty, empty, empty,
+            empty.bool(), last - rows < capacity, n,
+        )
+    else:
+        layout = original(
+            req,
+            pos,
+            window=window,
+            capacity=capacity,
+            floor=floor,
+            num_groups=num_groups,
+        )
     if not _IS_HCU:
         return layout
     n = pos.numel()
@@ -229,8 +269,44 @@ def around_copy_packed_tokens(original, src, dst, src_loc, dst_loc, *, page_size
     return None
 
 
+@dataclass
+class PendingHistory:
+    src: torch.Tensor
+    matches: torch.Tensor
+    ready: torch.cuda.Event | None
+    unread: set[int]
+
+    def check(self, layer):
+        if self.ready is not None:
+            self.ready.synchronize()
+            self.ready = None
+        if not self.matches[layer].item():
+            raise RuntimeError("SWA history is missing: replay or window ownership is invalid")
+        self.unread.remove(layer)
+
+
+def prepare_prefill_history(window):
+    from sglang.srt.mem_cache import dsv41_request_window as R
+
+    layout = window.layout
+    window._pending_history = None
+    if (layout is None or not layout.history_loc.numel()
+            or R.get_is_capture_mode() or R._capturing()):
+        return
+    src = window._history_src(layout)
+    tags = window.tags.index_select(1, src)
+    match = ((tags == layout.history_pos) | ~layout.history_valid).all(dim=1)
+    host = torch.empty_like(match, device="cpu", pin_memory=True)
+    host.copy_(match, non_blocking=True)
+    ready = torch.cuda.Event()
+    ready.record()
+    window._pending_history = PendingHistory(src, host, ready, set(range(host.numel())))
+
+
 def _clear_history_src_cache(self) -> None:
+    self._pending_history = None
     self._history_src_cache = None
+    self._valid_history_rows = None
     self._history_src_last_layer = None
     self._history_src_capturing = None
 
@@ -271,11 +347,26 @@ def around_buffer(original, self, layer):
 
     capturing = R._capturing()
     in_capture = R.get_is_capture_mode() or capturing
+    if in_capture:
+        self._pending_history = None
     prepared_key = (layer, in_capture)
     if self.prepared != prepared_key:
         layout = self.layout
         if layout is None:
             raise RuntimeError("request-window metadata was not activated")
+        if layout.history_loc.numel() == 0:
+            self.prepared = prepared_key
+            return self.workspace.kv_buffer[0]
+        pending = getattr(self, "_pending_history", None)
+        if not in_capture and pending is not None and layer in pending.unread:
+            pending.check(layer)
+            copy_packed_rows(
+                self.state.kv_buffer[layer], self.workspace.kv_buffer[0],
+                pending.src, layout.history_loc, valid=layout.history_valid,
+                page_size=self.page_size, layout=self.state.kv_layout,
+            )
+            self.prepared = prepared_key
+            return self.workspace.kv_buffer[0]
         src = getattr(self, "_history_src_cache", None)
         last_layer = getattr(self, "_history_src_last_layer", None)
         cache_capturing = getattr(self, "_history_src_capturing", None)
@@ -287,24 +378,31 @@ def around_buffer(original, self, layer):
         ):
             src = self._history_src(layout)
             self._history_src_cache = src
+            self._valid_history_rows = None
             self._history_src_capturing = capturing
         self._history_src_last_layer = layer
+        dst = layout.history_loc
         if not in_capture:
-            valid = layout.history_valid
-            if not torch.equal(
-                self.tags[layer, src][valid], layout.history_pos[valid]
-            ):
+            rows = self._valid_history_rows
+            if rows is None:
+                valid = layout.history_valid.nonzero().flatten()
+                rows = (src.index_select(0, valid), dst.index_select(0, valid),
+                        layout.history_pos.index_select(0, valid))
+                self._valid_history_rows = rows
+            src, dst, expected = rows
+            if src.numel() and not torch.equal(self.tags[layer].index_select(0, src), expected):
                 raise RuntimeError(
                     "SWA history is missing: replay or window ownership is invalid"
                 )
-        R.copy_packed_tokens(
-            self.state.kv_buffer[layer],
-            self.workspace.kv_buffer[0],
-            src,
-            layout.history_loc,
-            page_size=self.page_size,
-            layout=self.state.kv_layout,
-        )
+        if src.numel():
+            R.copy_packed_tokens(
+                self.state.kv_buffer[layer],
+                self.workspace.kv_buffer[0],
+                src,
+                dst,
+                page_size=self.page_size,
+                layout=self.state.kv_layout,
+            )
         self.prepared = prepared_key
     return self.workspace.kv_buffer[0]
 
@@ -312,8 +410,12 @@ def around_buffer(original, self, layer):
 def around_commit(original, self, layer):
     if not _IS_HCU:
         return original(self, layer)
+    buffer = self.buffer(layer)
+    pending = getattr(self, "_pending_history", None)
+    if pending is not None:
+        pending.unread.discard(layer)
     commit_packed_rows(
-        self.buffer(layer),
+        buffer,
         self.state.kv_buffer[layer],
         self.tags[layer],
         self.layout,

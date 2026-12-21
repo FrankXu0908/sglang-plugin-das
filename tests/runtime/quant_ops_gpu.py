@@ -42,5 +42,35 @@ class SmoothAsmGpuTests(unittest.TestCase):
             graph.replay();torch.cuda.synchronize()
             torch.testing.assert_close(out,self.reference(),rtol=.025,atol=.025)
 
+    def test_incomplete_k_tile_and_wider_than_16_tokens_is_finite_and_correct(self):
+        """Hy3 at TP8: the shared expert's down projection is N=4096, K=192 (1536 / 8); lightop's ASM kernel is wrong
+        for incomplete 256-wide K tiles over batch widths that depend on N. (N, K, M, calls of the ASM kernel)"""
+        points=[(4096,192,m,0) for m in (17,20,24,32)]+[(4096,320,24,0),(4096,448,24,0),(2048,192,64,0),(1024,384,64,0),(1536,192,96,0),(4096,512,20,1)]
+        for n,k,m,asm_calls in points:
+            a=torch.randint(-100,101,(m,k),device='cuda',dtype=torch.int8)
+            b=torch.randint(-31,32,(n,k),device='cuda',dtype=torch.int8).T
+            sa=torch.linspace(.002,.01,m,device='cuda').reshape(m,1)
+            sb=torch.linspace(.001,.01,n,device='cuda').reshape(n,1)
+            with self.subTest(n=n,k=k,m=m),patch.object(O,'gemm_w8a8_smooth_asm',wraps=O.gemm_w8a8_smooth_asm) as asm:
+                out=C.triton_scaled_mm(a,b,sa,sb,torch.bfloat16)
+            torch.cuda.synchronize()
+            self.assertEqual(asm.call_count,asm_calls)
+            self.assertTrue(bool(torch.isfinite(out).all()),'N=%d K=%d M=%d: %d of %d values not finite'%(n,k,m,int((~torch.isfinite(out)).sum()),out.numel()))
+            torch.testing.assert_close(out,((a.float()*sa)@(b.float()*sb.T)).to(torch.bfloat16),rtol=.025,atol=.025)
+
+    def test_incomplete_k_tile_triton_path_replays_in_a_graph(self):
+        a=torch.randint(-100,101,(20,192),device='cuda',dtype=torch.int8)
+        b=torch.randint(-31,32,(4096,192),device='cuda',dtype=torch.int8).T
+        sa=torch.linspace(.002,.01,20,device='cuda').reshape(20,1)
+        sb=torch.linspace(.001,.01,4096,device='cuda').reshape(4096,1)
+        for _ in range(3):C.triton_scaled_mm(a,b,sa,sb,torch.bfloat16)
+        torch.cuda.synchronize();graph=torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):out=C.triton_scaled_mm(a,b,sa,sb,torch.bfloat16)
+        for factor in [.5,1.75]:
+            sa.mul_(factor);sb.mul_(factor)
+            graph.replay();torch.cuda.synchronize()
+            self.assertTrue(bool(torch.isfinite(out).all()))
+            torch.testing.assert_close(out,((a.float()*sa)@(b.float()*sb.T)).to(torch.bfloat16),rtol=.025,atol=.025)
+
 
 if __name__=='__main__':unittest.main()

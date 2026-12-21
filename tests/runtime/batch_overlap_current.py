@@ -11,6 +11,9 @@ register_envs()
 from hcu_sglang import batch_overlap as P
 from hcu_sglang.layers.moe import deepep_current as D
 from sglang.srt.batch_overlap import single_batch_overlap as S
+from sglang.srt.layers import moe
+from sglang.srt.layers.moe import utils as moe_utils
+from sglang.srt.managers import scheduler
 from sglang.srt.models import deepseek_v2 as M
 from sglang.srt.plugins.hook_registry import HookRegistry
 from sglang.test.test_utils import CustomTestCase
@@ -107,6 +110,48 @@ class CombineOverlapTests(CustomTestCase):
         with patch.object(P, 'is_hcu', return_value=False):
             self.assertIs(P.around_compute_overlap_args(original, dispatch, stream), value)
         original.assert_called_once_with(dispatch, stream)
+
+    def test_sbo_initialization_uses_hcu_detection_without_changing_other_flags(self):
+        self.assertIs(moe.initialize_moe_config, moe_utils.initialize_moe_config)
+        self.assertIs(scheduler.initialize_moe_config, moe_utils.initialize_moe_config)
+        execution = SimpleNamespace(
+            moe=SimpleNamespace(
+                moe_a2a_backend="deepep", moe_runner_backend="deep_gemm",
+                deepep_mode="normal", deepep_config="test-config",
+                disable_flashinfer_cutlass_moe_fp4_allgather=True,
+                disable_shared_experts_fusion=True,
+            ),
+            overlap=SimpleNamespace(
+                enable_single_batch_overlap=True, enable_two_batch_overlap=False,
+                tbo_token_distribution_threshold=0.48,
+            ),
+        )
+        spec = SimpleNamespace(speculative_moe_runner_backend="deep_gemm",
+                               speculative_moe_a2a_backend="deepep")
+        model = SimpleNamespace(quantization="compressed-tensors")
+        flags = SimpleNamespace(moe=SimpleNamespace())
+        with (
+            patch.object(moe_utils, "get_exec", return_value=execution),
+            patch.object(moe_utils, "get_spec", return_value=spec),
+            patch.object(moe_utils, "get_model", return_value=model),
+            patch.object(moe_utils, "get_flags", return_value=flags),
+            patch.object(moe_utils, "is_cuda", return_value=True) as is_cuda,
+            patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)) as capability,
+            patch.object(P, "is_hcu", return_value=True) as hcu,
+        ):
+            scheduler.initialize_moe_config()
+            self.assertTrue(flags.moe.sbo_enabled)
+            self.assertFalse(flags.moe.tbo_enabled)
+            self.assertEqual(flags.moe.deepep_config, "test-config")
+            self.assertEqual(flags.moe.tbo_token_distribution_threshold, 0.48)
+            self.assertEqual(flags.moe.quantization, "compressed-tensors")
+            is_cuda.assert_not_called()
+            capability.assert_not_called()
+            self.assertIs(moe_utils.is_cuda, is_cuda)
+            hcu.return_value = False
+            with self.assertRaisesRegex(ValueError, "SBO.*SM90"):
+                scheduler.initialize_moe_config()
+            capability.assert_called_once_with()
 
 
 if __name__ == '__main__':

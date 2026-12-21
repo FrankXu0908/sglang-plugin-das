@@ -1,5 +1,7 @@
 import torch
 from torch import nn
+from sglang.srt.environ import envs
+from hcu_sglang.layers.fused_rms_quant import Int8QuantizedInput
 from sglang.srt.layers.quantization.base_config import QuantizeMethodBase
 
 
@@ -46,7 +48,7 @@ def enabled(layer, quant_config, prefix):
         raise ValueError("DeepSeek V4.1 INT8 projection runtime currently requires HCU")
     return True
 
-def _grouped(x, w, s, groups, rank, *, output_dtype=None):
+def _grouped(x, w, s, groups, rank, *, output_dtype=None, input_quant_args=None, quantize_output=False):
     output_dtype = output_dtype or x.dtype
     if (
         x.ndim != 3 or x.shape[1] != groups or groups <= 0 or rank < 0
@@ -61,11 +63,19 @@ def _grouped(x, w, s, groups, rank, *, output_dtype=None):
     m = x.shape[0]
     if not m or not rank:
         return torch.empty((m, groups, rank), dtype=output_dtype, device=x.device)
-    if x.is_cuda and (groups, rank, x.shape[-1]) == (8, 1024, 4096):
-        from hcu_sglang.layers.quantization.dsv41_int8_native import project, supported
+    if x.is_cuda and torch.version.hip is not None:
+        from .dsv41_int8_service import has_native_backend, project
 
-        if supported(x, groups, rank, output_dtype):
-            return project(x, w, s, groups, rank)
+        if has_native_backend() or envs.SGLANG_DSV41_INT8_SERVICE_OPT.get():
+            return project(x, w, s, groups, rank, output_dtype=output_dtype,
+                           input_quant_args=input_quant_args, quantize_output=quantize_output)
+        if input_quant_args is None and not quantize_output:
+            from . import dsv41_int8_native
+
+            if dsv41_int8_native.supported(x, groups, rank, output_dtype):
+                return dsv41_int8_native.project(x, w, s, groups, rank)
+    if input_quant_args is not None or quantize_output:
+        raise ValueError("Fused INT8 projection requires HIP and SERVICE_OPT=1")
     xf = x.float()
     absmax = xf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10)
     scales = absmax / 127
@@ -82,8 +92,63 @@ def _grouped(x, w, s, groups, rank, *, output_dtype=None):
     return torch.stack(outputs, dim=1)
 
 
-def grouped(x, layer, groups, rank):
-    return _grouped(x, layer.weight, layer.weight_scale, groups, rank)
+def grouped(x, layer, groups, rank, *, input_quant_args=None, quantize_output=False):
+    result = _grouped(
+        x,
+        layer.weight,
+        layer.weight_scale,
+        groups,
+        rank,
+        input_quant_args=input_quant_args,
+        quantize_output=quantize_output,
+    )
+    if quantize_output and x.shape[0]:
+        _, quantized, scales = result
+        return Int8QuantizedInput(quantized, scales, x.dtype)
+    return result
+
+
+def transform_quant_available(groups, rank, width):
+    # These projection adapters are calibrated against the packed service ABI.
+    if torch.version.hip is None or not envs.SGLANG_DSV41_INT8_SERVICE_OPT.get():
+        return False
+    from .dsv41_int8_service import grouped_input_pitch
+
+    if grouped_input_pitch(1, groups, rank, width) is None:
+        return False
+    try:
+        from lightop.quant.transforms import is_transform_quant_available
+    except (ImportError, OSError, RuntimeError):
+        return False
+    return is_transform_quant_available()
+
+
+def rope_grouped_input(x, frequencies, positions, groups, rank, rope_dim):
+    """Emit the packed WoA operand; model initialization checks kernel support."""
+    from lightop.quant import rope_per_token_quant
+
+    from .dsv41_int8_service import grouped_input_pitch
+
+    if (
+        x.dtype != torch.bfloat16
+        or x.stride(2) != 1
+        or x.stride(1) < x.shape[2]
+        or x.stride(0) < x.shape[1] * x.stride(1)
+    ):
+        return None
+    width = x.shape[1] // groups * x.shape[2]
+    pitch = grouped_input_pitch(x.shape[0], groups, rank, width)
+    return rope_per_token_quant(
+        x,
+        frequencies,
+        positions,
+        groups,
+        rope_dim,
+        inverse=True,
+        dtype=torch.int8,
+        output_pitch=pitch,
+    )
+
 
 def linear(x, weight, scale, *, output_dtype=None):
     """Run a row-major W8A8 projection without dequantizing the weight."""
@@ -115,6 +180,11 @@ class ChannelwiseInt8Method(QuantizeMethodBase):
             raise ValueError("INT8 projection requires finite positive channel scales")
 
 
+
+        if layer.weight.is_cuda and torch.version.hip is not None:
+            from .dsv41_int8_service import prepare_weight
+
+            prepare_weight(layer.weight)
 
     def apply(self, layer, x, bias=None):
         return self.apply_with_output_dtype(layer, x, bias, output_dtype=x.dtype)
@@ -195,7 +265,13 @@ def around_step_bias(original, head, prev_tokens, *, hidden_states, state):
                   head.markov_w2.weight_scale[start:end], output_dtype=dtype), state
 
 
-def around_draft_lm_logits(original, model, x_post_hc):
+def around_draft_lm_logits(original, model, x_post_hc, *, vp_padded_rows=None):
+    if getattr(model, "draft_lm_head_vp", None) is not None:
+        from hcu_sglang.speculative_vp.dspark import around_compute_base_logits_post_hc
+
+        return around_compute_base_logits_post_hc(
+            original, model, x_post_hc, vp_padded_rows=vp_padded_rows
+        )
     from .channelwise_fp8 import ChannelwiseFp8Method
     method = getattr(model.lm_head, "quant_method", None)
     if not model._use_fp32_lm_head or not isinstance(method, ChannelwiseFp8Method):

@@ -41,7 +41,7 @@ def run_attention(mode, query, cache, indices, lengths, sink):
     # The HCU entrypoint hook re-dispatches from this setting and ignores the
     # explicit backend argument; pin the torch backend these kwargs target.
     with patch.dict(os.environ, {'SGLANG_HACK_FLASHMLA_BACKEND': 'torch'}):
-        if mode == 'paged':
+        if mode in ('paged', 'paged_bf16'):
             return flash_mla_with_kvcache_entrypoint(
                 backend='torch', q=query, k_cache=cache, head_dim_v=512,
                 softmax_scale=0.01, indices=indices, topk_length=lengths,
@@ -54,9 +54,10 @@ def run_attention(mode, query, cache, indices, lengths, sink):
 
 
 class TestFlashMLAMaskedKV(CustomTestCase):
+    @patch.dict(os.environ, {'SGLANG_HACK_FLASHMLA_BACKEND': 'torch'})
     def test_masked_values_and_graph_updates(self):
         cases = []
-        for mode in ['paged', 'sparse']:
+        for mode in ['paged', 'paged_bf16', 'sparse']:
             for heads in [8, 64]:
                 for name, ids, length in [
                     ('finite', [-1, 1], 2),
@@ -77,6 +78,8 @@ class TestFlashMLAMaskedKV(CustomTestCase):
                         result = torch.full((8, 1, 512), value, dtype=torch.bfloat16)
                         if poison:
                             result[0] = float('nan')
+                        if mode == 'paged_bf16':
+                            return result.reshape(1, 8, 1, 512)
                         return result
 
                     cache = values(0.25).cuda()
@@ -108,6 +111,8 @@ class TestFlashMLAMaskedKV(CustomTestCase):
                 cache = packed_cache(1.0, True).cuda() if mode == 'paged' else torch.full(
                     (8, 1, 512), float('nan'), device='cuda', dtype=torch.bfloat16
                 )
+                if mode == 'paged_bf16':
+                    cache = cache.reshape(1, 8, 1, 512)
                 indices = torch.tensor([[0]], device='cuda', dtype=torch.int32)
                 lengths = torch.ones(1, device='cuda', dtype=torch.int32)
                 result = run_attention(mode, query, cache, indices, lengths, sink)

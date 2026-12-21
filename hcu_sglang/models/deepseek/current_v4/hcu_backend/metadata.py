@@ -141,7 +141,7 @@ class PagedIndexerMetadata:
         in DeepGEMM's slot: a single tensor, so graph replay copies it in place.
         None elsewhere (c4, row-chunked prefill), where nothing reads it."""
         from hcu_sglang.models.deepseek.current_v4.hcu_backend import lightop_indexer
-        if self.compress_ratio not in (1, 2) or self.row_chunk > 0 or self.use_prefill_cuda_graph or (not lightop_indexer.lightop_paged_indexer_available()) or (not lightop_indexer.schedule_rows_supported(self.compressed_seq_lens.numel(), self.rows_per_request)):
+        if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get() or self.compress_ratio not in (1, 2) or self.row_chunk > 0 or self.use_prefill_cuda_graph or (not lightop_indexer.lightop_paged_indexer_available()) or (not lightop_indexer.schedule_rows_supported(self.compressed_seq_lens.numel(), self.rows_per_request)):
             return None
         return lightop_indexer.get_paged_mqa_logits_schedule(context_lens=self.compressed_seq_lens, rows_per_request=self.rows_per_request)
 

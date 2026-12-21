@@ -39,6 +39,25 @@ class ReplayValidationCpuTests(unittest.TestCase):
         cfg.cuda_graph_config.prefill.backend=Backend.FULL
         with self.assertRaisesRegex(ValueError,'other than breakable'):self.features(cfg)
 
+    def test_interleave_pd_replay_uses_plugin_layer_split_selection(self):
+        from hcu_sglang.config import CP_CACHE_LAYER_SPLIT_ENV
+        from hcu_sglang.mem_cache.cp_cache_layer_split.utils import should_use_cp_cache_layer_split_pool
+        import os
+
+        cfg = self.config(enable_encoder_swa_bounded_replay=True, enable_prefill_cp=True,
+                          cp_strategy="interleave", attn_cp_size=8, attn_dp_size=1,
+                          disaggregation_mode="prefill", disaggregation_transfer_backend="mooncake",
+                          cuda_graph_config=S(prefill=S(backend=Backend.DISABLED)))
+        runner = S(is_draft_worker=False)
+        with patch.object(O, "_is_hcu", True), patch.dict(os.environ, {CP_CACHE_LAYER_SPLIT_ENV: "1"}):
+            self.features(cfg)
+            self.assertTrue(should_use_cp_cache_layer_split_pool(runner))
+            self.assertFalse(should_use_cp_cache_layer_split_pool(S(is_draft_worker=True)))
+        with patch.object(O, "_is_hcu", True), patch.dict(os.environ, {CP_CACHE_LAYER_SPLIT_ENV: "0"}):
+            with self.assertRaisesRegex(ValueError, "context parallelism"):
+                self.features(cfg)
+            self.assertFalse(should_use_cp_cache_layer_split_pool(runner))
+
     def test_decoder_auto_declares_source_default_without_rewriting_prefill_limit(self):
         cfg=self.config(enable_decoder_swa_bounded_replay=None,moe_a2a_backend='none')
         declarations=self.features(cfg);self.assertEqual(declarations,[{'enable_decoder_swa_bounded_replay':True}]);self.assertIsNone(cfg.cuda_graph_config.prefill.max_seq_len)

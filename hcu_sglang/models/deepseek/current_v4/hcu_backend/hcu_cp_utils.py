@@ -1,6 +1,7 @@
 """Legacy prefill CP helpers retained for HIP, NPU, and MUSA callers."""
 import functools
 from dataclasses import dataclass
+import functools
 from itertools import accumulate
 from typing import List
 import torch
@@ -233,7 +234,10 @@ def cp_all_gather_rerange_finish(handle):
     torch.cuda.current_stream().wait_event(event)
     return _interleave_cp_output(output_tensor, cp_size)
 
-def cp_all_gather_rerange_output(input_tensor, cp_size, forward_batch, stream, *, chunk_large_output=False):
+def cp_all_gather_rerange_output(
+    input_tensor, cp_size, forward_batch, stream, *,
+    chunk_large_output=False, aux_workspace_scope=None, output_buffer=None,
+):
     """
     # for in-seq-split
     |   +-----------before allgather------------+|
@@ -263,29 +267,37 @@ def cp_all_gather_rerange_output(input_tensor, cp_size, forward_batch, stream, *
     from hcu_sglang.models.deepseek.current_v4.hcu_backend.compat import is_dsa_prefill_cp_round_robin_split
     if is_dsa_prefill_cp_round_robin_split():
         gather_index = getattr(forward_batch.attn_cp_metadata, "gather_index", None)
-        if (
-            chunk_large_output
-            and input_tensor.ndim == 2
-            and gather_index is None
-            and not _use_inplace_cp_output(
-                input_tensor, input_tensor.shape[0] * cp_size, cp_size
-            )
-        ):
+        rows = input_tensor.shape[0]
+        if chunk_large_output and input_tensor.ndim == 2 and gather_index is None:
             from .interleave import (
                 _gather_interleaved_tensor_chunked,
                 _HCU_GATHER_CHUNK_THRESHOLD_BYTES,
             )
 
-            rows = input_tensor.shape[0]
-            if input_tensor.numel() * cp_size * input_tensor.element_size() >= (
-                _HCU_GATHER_CHUNK_THRESHOLD_BYTES
-            ):
+            large = input_tensor.numel() * cp_size * input_tensor.element_size() >= _HCU_GATHER_CHUNK_THRESHOLD_BYTES
+            inplace = (large or aux_workspace_scope is not None) and _use_inplace_cp_output(
+                input_tensor, rows * cp_size, cp_size
+            )
+            if output_buffer is None and aux_workspace_scope is not None and (large or inplace):
+                from hcu_sglang.layers.moe.dsv41_prefill_graph import reusable_cp_workspace
+
+                output_buffer = aux_workspace_scope.enter_context(
+                    reusable_cp_workspace(input_tensor, cp_size)
+                )
+            if large and not inplace:
                 # Legacy shards already include CP padding; preserve every row.
                 return _gather_interleaved_tensor_chunked(
-                    input_tensor, cp_size, rows, rows, rows * cp_size
+                    input_tensor, cp_size, rows, rows, rows * cp_size, output_buffer=output_buffer
                 )
-        with use_symmetric_memory(get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()):
-            output_tensor = input_tensor.new_empty((input_tensor.shape[0] * cp_size, *input_tensor.shape[1:]))
+        out_shape = (rows * cp_size, *input_tensor.shape[1:])
+        if output_buffer is None:
+            with use_symmetric_memory(get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()):
+                output_tensor = input_tensor.new_empty(out_shape)
+        else:
+            assert gather_index is None and output_buffer.shape == out_shape
+            assert output_buffer.dtype == input_tensor.dtype and output_buffer.device == input_tensor.device
+            assert output_buffer.is_contiguous()
+            output_tensor = output_buffer
         attn_cp_all_gather_into_tensor(output_tensor, input_tensor)
         if gather_index is not None:
             return output_tensor[gather_index]

@@ -29,8 +29,13 @@ def around_validate_peer_state_layout(original,manager,peer):
         destination_types=peer.dst_state_types
         if len(source['states'])!=len(source_types) or len(destination['states'])!=len(destination_types):
             raise RuntimeError('LayerSplit state descriptors/types are incomplete')
+        window_type = StateType.DSV41_SWA_WINDOW
+        if (window_type in source_types) != (window_type in destination_types):
+            raise RuntimeError("Encoder SWA replay requires request windows on both PD workers")
         for i,state_type in enumerate(source_types):
             j=resolve_state_component_dst_index(source_types,destination_types,i)
+            if state_type == window_type and manager.kv_args.state_data_formats[i] != peer.dst_state_data_formats[j]:
+                raise RuntimeError("Encoder SWA replay ring capacity or KV format differs between P and D")
             pointers=manager.kv_args.state_data_ptrs[i]
             sizes=manager.kv_args.state_item_lens[i]
             dst_pointers=peer.dst_state_data_ptrs[j]

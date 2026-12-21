@@ -14,7 +14,7 @@ from .storage_queues import PreallocError, _align, all_reduce_cpu_flags
 
 def vote(queue, condition, maximum=True):
     return bool(
-        all_reduce_cpu_flags([int(condition)], (queue.gloo_group,), maximum=maximum)[0]
+        all_reduce_cpu_flags([int(bool(condition))], (queue.gloo_group,), maximum=maximum)[0]
     )
 
 

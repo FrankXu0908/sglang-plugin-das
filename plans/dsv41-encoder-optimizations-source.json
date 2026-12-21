@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "scope": "DSV4.1 E-only packed ViT, fused operators and bucketed graph startup warmup",
+  "das_sha": "6122bbbeb49f3efc931405a5bbc9c590d6028db1",
+  "plugin_base_sha": "5ded6acf9e022470176d903e8ec7c0578447c901",
+  "adapter_sha": "0d30a246e54002d0b2128794e3f8678cae816afc",
+  "source_files": [
+    {
+      "path": "python/sglang/srt/models/deepseek_v41_vit.py",
+      "sha256": "b6f783ffa0e3ae43668924e90cb9778db49406c32221c41d95e176eb8295c2c7"
+    },
+    {
+      "path": "python/sglang/srt/multimodal/deepseek_v41_vit_cuda_graph_runner.py",
+      "sha256": "e666cbfed111868f36a84bcd0316146158f68560895b477baf9cafd7e605482e"
+    },
+    {
+      "path": "python/sglang/srt/models/deepseek_v4.py",
+      "sha256": "c62da80b1a2aa61636a27af1b1cfbe10cc2db23207c025f46b5908e12e577bd8"
+    },
+    {
+      "path": "python/sglang/srt/layers/attention/vision.py",
+      "sha256": "c5eb16d1d72689d744ecd5ae873013a6941f6d884935d9cfbb9c1a51defd6251"
+    },
+    {
+      "path": "python/sglang/srt/environ.py",
+      "sha256": "b10df8c1f0a3ded2b0e9b5e4fe86f5fb0fb2f8484f1c263a5f62f504e7306030"
+    }
+  ],
+  "official_snapshot": [
+    {
+      "path": "environ.py",
+      "sha256": "80017ce7326d2af4d331518f1c3a3d24f1a379c8193f59b2ffabd54017c21441"
+    },
+    {
+      "path": "layers/attention/vision.py",
+      "sha256": "a36f4c196bbcaa0c5389917671e0c445f25daa8cbbf6cb42ad1447c23e1a1427"
+    },
+    {
+      "path": "layers/layernorm.py",
+      "sha256": "98072d836e0c77312058521ee1015c80177b2c370da7408fd066eec61015ff21"
+    },
+    {
+      "path": "model_loader/loader.py",
+      "sha256": "2d8d206eda68de8d2f5935c1fc869dba282152b2a097b890b9ad51fa1b79d2d3"
+    },
+    {
+      "path": "disaggregation/encoder/server.py",
+      "sha256": "1b76693220949152dbe746f853d4fe97af440125fc35869593a75cc5865c1f5c"
+    },
+    {
+      "path": "managers/schedule_batch.py",
+      "sha256": "c382bf0066d70e19b4b9e38c92ff0029d39996238f8f0685f4c1dadbfa4e8a96"
+    },
+    {
+      "path": "model_executor/runner_utils/pool.py",
+      "sha256": "6bf16a4fb162f057e8f66d5c57cf0a3108b30717df5af8a15c8b28a09828ba0b"
+    }
+  ],
+  "targets": [
+    {
+      "path": "hcu_sglang/multimodal/dsv41/vit.py",
+      "sha256": "6c202793c6e7dea2a5f8ae1da435f77119dc6098abeec9bc9ee4359106a5110a"
+    },
+    {
+      "path": "hcu_sglang/multimodal/dsv41/vit_graph.py",
+      "sha256": "ef880eee8aca2a71fddce55744e0dad330a7c082926a26f138e576ea13b0bc90"
+    },
+    {
+      "path": "hcu_sglang/multimodal/dsv41/encoder.py",
+      "sha256": "3aff80087b0e1061d92643d3d53500150a2be2664ca58b480eb4e5d69d55cad4"
+    },
+    {
+      "path": "hcu_sglang/models/deepseek/current_v4/execution/core.py",
+      "sha256": "043e4710ddd4cc7d973e9057d7bf4733903e6f2218dc4bd9749a3789dbc8469d"
+    },
+    {
+      "path": "hcu_sglang/environ.py",
+      "sha256": "e98d1b78ed7bf559f2a2b1073a870198c00b95c3fe8795af115679083d13d1f6"
+    },
+    {
+      "path": "examples/deepseek_v41_epd/encoder.sh",
+      "sha256": "3c7d0a918969d3f57a6631ac3802ff1937f308944298c8e3e7bbfd909c3a1a12"
+    }
+  ],
+  "adaptations": [
+    "Keep source comments and docstrings; import migrated ViT and runner from the plugin package, with internal HCU detection.",
+    "Use plugin ViT/Aligner only for encoder-only construction; preserve existing local-ViT and language P/D paths.",
+    "Fixed official VisionAttention accepts but ignores the new strided-QKV keyword. Set the inherited eligibility fields in the E-only Attention subclass; reuse the actual host forward and backend whitelist.",
+    "Route existing public get_image_feature to packed E implementation and retain its Tensor return contract so fixed MMEncoder does not require a server replacement. Other roles continue returning per-item lists.",
+    "Extract image patch loading, borrowed IPC release and preallocated span assembly as plugin helpers with explicit self. Retain native reconstruct consumer count and per-stream release.",
+    "Warm ViT graphs after encoder weights load via existing post_load_weights Hook. No graph capture in request handling; uncaptured shapes use eager. Default E script enables fused kernels and graph warmup with explicit environment overrides.",
+    "Register fork-only env descriptors before model construction; do not replace existing host descriptors. Reject warmup packs without positive per-image grids or bucket alignment.",
+    "No new Hook registry targets; existing causal constructor, get_image_feature and post_load_weights registrations cover this path.",
+    "Encoder strict load originally returned before the native model post-load lifecycle. Call the existing post_load_weights Hook after successful encoder load; failure exits without warming. CPU lifecycle regression covers both branches."
+  ],
+  "validation": {
+    "encoder_cpu": "11 passed this turn; full migrated ViT/Aligner plus real selected official VisionAttention constructor/forward and RMSNorm; attention device math uses segmented CPU reference and communication/linear providers are fixtures",
+    "epd_cpu": "19 passed this turn; existing selected-host lifecycle, processor, pool, errors, CP boundary tests; E fixtures updated for packed interface and warmup",
+    "before_regression": "Same two-image public-entry case fails against 5ded6ac encoder implementation: expected one packed call, got two",
+    "gpu": "3 tests collected and skipped without explicit HCU_PLUGIN_RUN_GPU_TESTS=1; no device kernel compilation, numerical or real Graph claim",
+    "full_service": "pending: full official+adapter+plugin loading, real weights, E->P transfer, CP8/DSPARK image requests and performance",
+    "structure": "L0 passed: 679 Python files, 8 Skills; runtime package/launcher/spawn tests 6/6 passed",
+    "docs": "Development entry relative links/anchors 9 checked; fences, E Bash syntax, guide build/check and diff whitespace passed. Browser host unavailable; screenshot/interaction/narrow screen not verified.",
+    "guide_tests": "5 passed, 1 error: Windows WinError 1314 creating symlink; do not claim full suite passed"
+  },
+  "out_of_scope": [
+    "E->P item hash propagation",
+    "adaptive dispatch contract and production missing-embedding exception",
+    "E TP>1 and PP>1 admission",
+    "P/D optimization changes",
+    "deploy, restart or push"
+  ],
+  "followup_adaptations": [
+    {
+      "date": "2026-12-03",
+      "behavior": "Warm BLAS handle and three full forward passes on the exact shared capture stream before capture; explicit graph stream and forward-stream waits. Extend GPU bucket regression to real BF16 GEMM.",
+      "cpu": "E 12/12 and EPD 19/19 passed; pre-fix lazy-BLAS side-stream regression reproduced error",
+      "gpu": "pending; no HCU in this environment",
+      "targets": [
+        {
+          "path": "hcu_sglang/multimodal/dsv41/vit_graph.py",
+          "sha256": "b5a866614f94b5f4565a654a2527d0d7ff1580231225dd6aed421ffd0b2e05f1"
+        },
+        {
+          "path": "tests/runtime/dsv41_encoder_cpu.py",
+          "sha256": "f576f1212ec43c3e9632496d43e28ab1ad9e0982714946eaba4f46a31a097692"
+        },
+        {
+          "path": "tests/runtime/dsv41_encoder_gpu.py",
+          "sha256": "bd1ffcf54975c2a75e7904ee9f58c446d1fae221e5f568cb82c26e4a413d8ad0"
+        }
+      ]
+    }
+  ]
+}

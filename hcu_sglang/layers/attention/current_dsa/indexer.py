@@ -228,6 +228,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.use_dsa_indexer_fusion = (
             not self.glm5_next_fp32_head_gates
             and _is_cuda
+            and not _is_hcu
             and not envs.SGLANG_DISABLE_DSA_INDEXER_FUSION.get()
             and not is_neox_style
         )

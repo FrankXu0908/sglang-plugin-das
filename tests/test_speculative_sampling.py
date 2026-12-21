@@ -31,6 +31,7 @@ class TestSpeculativeSampling(unittest.TestCase):
         ):
             speculative_compat.register_hooks()
         expected = {
+            "sglang.srt.speculative.dflash_utils._dflash_top_p_renorm_prob": speculative_compat.around_dflash_top_p_renorm_prob,
             "sglang.srt.speculative.eagle_utils._can_use_sparse_uno_tree_target_sampling": subject.around_can_use_sparse_target_sampling,
             "sglang.srt.speculative.uno_utils.sample_uno_tree_target_tokens": subject.around_sample_tree_target_tokens,
         }
@@ -39,6 +40,38 @@ class TestSpeculativeSampling(unittest.TestCase):
                 [call for call in register.call_args_list if call.args[0] == target],
                 [mock.call(target, hook, HookType.AROUND)],
             )
+
+    def test_dflash_top_p_dispatches_only_hcu_device_tensors(self):
+        from hcu_sglang import speculative_compat as compat
+
+        probs = types.SimpleNamespace(device=torch.device("cuda"))
+        cpu_probs = torch.tensor([[0.25, 0.75]])
+        top_ps = torch.tensor([0.95])
+        original = mock.Mock(return_value=mock.sentinel.upstream)
+        provider = types.ModuleType("sglang.kernels.ops.sampling.renorm_triton")
+        triton = mock.Mock(return_value=mock.sentinel.hcu)
+        provider.top_p_renorm_probs_triton = triton
+
+        with mock.patch.dict(sys.modules, {provider.__name__: provider}):
+            with mock.patch.object(compat, "is_hcu", return_value=True):
+                self.assertIs(
+                    compat.around_dflash_top_p_renorm_prob(original, probs, top_ps),
+                    mock.sentinel.hcu,
+                )
+                original.assert_not_called()
+                self.assertIs(
+                    compat.around_dflash_top_p_renorm_prob(original, cpu_probs, top_ps),
+                    mock.sentinel.upstream,
+                )
+            with mock.patch.object(compat, "is_hcu", return_value=False):
+                self.assertIs(
+                    compat.around_dflash_top_p_renorm_prob(original, probs, top_ps),
+                    mock.sentinel.upstream,
+                )
+        triton.assert_called_once_with(probs, top_ps)
+        self.assertEqual(
+            original.call_args_list, [mock.call(cpu_probs, top_ps), mock.call(probs, top_ps)]
+        )
 
     def test_policy_and_fallback(self):
         with mock.patch.object(subject, "is_hcu", return_value=True), mock.patch.dict(

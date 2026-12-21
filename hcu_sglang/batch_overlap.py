@@ -2,9 +2,31 @@
 
 from __future__ import annotations
 
+from dis import get_instructions
+from types import FunctionType
 from typing import Callable
 
 from hcu_sglang.utils.detection import is_hcu
+
+
+def around_initialize_moe_config(original):
+    if not isinstance(original, FunctionType) or not any(
+        isinstance(value, str)
+        and value.startswith("SBO (single batch overlap) is not supported on SM90 GPUs")
+        for value in original.__code__.co_consts
+    ):
+        return original()
+    cuda_checks = sum(
+        i.opname == "LOAD_GLOBAL" and i.argval == "is_cuda"
+        for i in get_instructions(original)
+    )
+    if cuda_checks != 1 or not is_hcu():
+        return original()
+    namespace = dict(original.__globals__, is_cuda=lambda: False)
+    initialize = FunctionType(original.__code__, namespace, original.__name__,
+                              original.__defaults__, original.__closure__)
+    initialize.__kwdefaults__ = original.__kwdefaults__
+    return initialize()
 
 
 def around_enable_combine_down_gemm(original: Callable[..., bool], cls: type) -> bool:
@@ -65,6 +87,11 @@ def around_dsv41_prefill_admission(original, self, running_batch):
 def register_hooks() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    HookRegistry.register(
+        "sglang.srt.layers.moe.utils.initialize_moe_config",
+        around_initialize_moe_config,
+        HookType.AROUND,
+    )
     HookRegistry.register(
         "sglang.srt.batch_overlap.single_batch_overlap."
         "SboFlags.enable_combine_down_gemm_two_stream_overlap",

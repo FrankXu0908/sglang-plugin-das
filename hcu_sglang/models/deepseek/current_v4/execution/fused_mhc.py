@@ -49,7 +49,12 @@ if _is_hip or _is_hcu:
         rmsnorm_per_token_fp8_with_sinkhorn,
         rmsnorm_per_token_int8_with_sinkhorn,
     )
-    from hcu_sglang.layers.fused_rms_quant import Int8PerTokenInput
+if _is_hcu and get_bool_env_var("SGLANG_HCU_DSV41_UNIFIED_PREFILL"):
+    from hcu_sglang.models.deepseek.current_v4.hcu_backend.mhc_boundary_hip import (
+        hc_boundary_fused_deferred, rmsnorm_with_sinkhorn,
+    )
+from hcu_sglang.layers.fused_rms_quant import Int8PerTokenInput
+
 if _is_gfx95_supported:
     from sglang.srt.models.deepseek_common.amd.deepseek_v4_gfx95_dense import (
         post_attention_norm,
@@ -593,6 +598,9 @@ def apply_moe_mhc(x: torch.Tensor, state: MhcPostOperands) -> torch.Tensor:
 
 
 def _gfx95_dense_post_attention_norm(layer, x: torch.Tensor, coefficients):
+    """layer.post_attention_layernorm(x) hosting the pending reduce + sinkhorn where
+    the gfx950 or HCU norm launch can (on HCU also emitting the shared experts' FP8 or
+    INT8 operand); the module norm plus a standalone reduce + sinkhorn elsewhere."""
     if _is_gfx95_supported:
         return post_attention_norm(layer, x, coefficients)
     if _is_hcu:
@@ -604,6 +612,7 @@ def _gfx95_dense_post_attention_norm(layer, x: torch.Tensor, coefficients):
                 int8=layer.ffn_norm_int8_operand,
             )
             if operand is not None:
+                # Read by DeepseekV2MoE._forward_shared_experts.
                 out._hip_mxfp8_operand = operand
             return out
         return norm_hosting_sinkhorn(layer.post_attention_layernorm, x, coefficients)
@@ -612,6 +621,13 @@ def _gfx95_dense_post_attention_norm(layer, x: torch.Tensor, coefficients):
 
 
 def norm_can_host_sinkhorn(norm, x: torch.Tensor, coefficients) -> bool:
+    """Whether the Triton row norm may host this boundary's reduce + sinkhorn.
+
+    Mirrors the guards of ``rmsnorm_with_sinkhorn`` (2-D rows, weight dtype, K % 32 == 0)
+    and excludes the norm variants that round differently or normalise over a prefix.
+    Keeping them in one place stops a new ``RMSNorm`` knob from being honoured by the
+    module norm while silently ignored by the hosting launch.
+    """
     return not (
         coefficients.materialized
         or x.dim() != 2
@@ -623,7 +639,11 @@ def norm_can_host_sinkhorn(norm, x: torch.Tensor, coefficients) -> bool:
 
 
 def norm_hosting_sinkhorn(norm, x: torch.Tensor, coefficients) -> torch.Tensor:
-    assert _is_hip or _is_hcu
+    """norm(x) with the boundary's pending reduce + sinkhorn in the same launch; the
+    Triton row norm rounds x * rstd * w to bf16 once. Shapes it does not cover take
+    the module norm after a standalone reduce + sinkhorn."""
+    # The import above is `_is_hip`-guarded; fail with a clear message instead of NameError.
+    assert _is_hip or _is_hcu, "the sinkhorn-hosting norm is a ROCm kernel"
     if not norm_can_host_sinkhorn(norm, x, coefficients):
         coefficients.materialize()
         return norm(x)
@@ -635,8 +655,12 @@ def norm_hosting_sinkhorn(norm, x: torch.Tensor, coefficients) -> torch.Tensor:
 
 def norm_hosting_sinkhorn_operand(
     norm, x: torch.Tensor, coefficients, *, int8: bool
-) -> tuple[torch.Tensor, Optional[object]]:
-    assert _is_hip or _is_hcu
+) -> Tuple[torch.Tensor, Optional[object]]:
+    """norm_hosting_sinkhorn whose launch also emits the norm's per-token operand: the
+    ``(fp8, scale, orig_dtype)`` a ``linear_takes_fp8_operand`` linear reads, or with
+    ``int8`` the Int8PerTokenInput an opted-in INT8 linear reads (HCU); the operand is
+    None on the shapes that take the module norm."""
+    assert _is_hip or _is_hcu, "the sinkhorn-hosting norm is a ROCm kernel"
     if not norm_can_host_sinkhorn(norm, x, coefficients):
         return norm_hosting_sinkhorn(norm, x, coefficients), None
     if int8:

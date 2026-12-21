@@ -24,6 +24,32 @@ R = module('hcu_sglang/models/qwen/qsa_tp_rows.py', 'qsa_tp_rows_test')
 
 
 class TraceTuningTests(unittest.TestCase):
+    def test_transfer_poll_requires_all_ranks_to_be_waiting(self):
+        import torch
+        from unittest.mock import Mock
+        for pending, peer_ready, delayed, expected in (
+            (True, False, False, 1), (True, True, False, 0),
+            (False, False, False, 0), (True, False, True, 0),
+        ):
+            with self.subTest(pending=pending, peer_ready=peer_ready, delayed=delayed):
+                inflight = [object()]
+                scheduler = SimpleNamespace(disagg_prefill_inflight_queue=inflight,
+                    tp_cpu_group=object(), process_disagg_prefill_inflight_queue=inflight.clear)
+                event = Mock()
+                event.query.return_value = not pending
+                result = SimpleNamespace(copy_done=event, delay_sample_func=object() if delayed else None)
+                status = torch.empty(1, dtype=torch.int32)
+
+                def reduce_status(value, op, group):
+                    self.assertIs(group, scheduler.tp_cpu_group)
+                    self.assertEqual(op, torch.distributed.ReduceOp.MAX)
+                    if peer_ready:
+                        value.fill_(1)
+
+                with patch.object(torch.distributed, "all_reduce", side_effect=reduce_status):
+                    D.poll_transfers_during_copy(scheduler, result, status)
+                self.assertEqual(len(inflight), 1 - expected)
+
     def test_tp_row_partition_preserves_effective_fallback(self):
         objects=[object()for _ in range(7)]
         calls=[]
@@ -76,6 +102,7 @@ class TraceTuningTests(unittest.TestCase):
                     gracefully_exit=False
                     _engine_paused=False
                     _deferred_input_requests=[]
+                    disagg_prefill_inflight_queue=[]
                     enable_staging=False
                     chunked_req=None
                     running_batch=object()

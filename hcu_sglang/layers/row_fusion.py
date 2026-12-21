@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import inspect
 import logging
-from functools import lru_cache
+from functools import lru_cache, partial
 import sglang.srt.layers.linear as N
 from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.layers.fused_rms_quant import Int8QuantizedInput
 
 logger = logging.getLogger(__name__)
 _IS_HCU = is_hcu()
@@ -23,11 +24,15 @@ if _use_fused_silu_mul_quant:
         logger.warning("Import fused silu_mul_quant error: %s", e)
 
 _lightop_fuse_silu_mul_clamp_quant = None
-if _use_fused_silu_mul_quant:
+if _use_fused_silu_mul_quant or is_hcu():
     try:
         from lightop import fuse_silu_mul_clamp_quant
+        from lightop.fuse_silu_mul_quant import is_silu_clamp_product_rounding_available
 
-        _lightop_fuse_silu_mul_clamp_quant = fuse_silu_mul_clamp_quant
+        if is_silu_clamp_product_rounding_available():
+            _lightop_fuse_silu_mul_clamp_quant = partial(
+                fuse_silu_mul_clamp_quant, round_silu=False
+            )
     except ImportError:
         pass
 
@@ -36,6 +41,7 @@ if (
     _use_fused_silu_mul_fp8_quant
     or _use_fused_bailing_silu_mul_fp8_quant
     or _use_fused_dpskv4_silu_mul_fp8_quant
+    or is_hcu()
 ):
     try:
         from lightop.activation import (
@@ -96,7 +102,7 @@ def configure_dsv41_shared_fp8(mlp):
 
 def supports_fused_silu_mul_quant_input(self) -> bool:
     return bool(
-        _use_fused_silu_mul_quant
+        (_use_fused_silu_mul_quant or getattr(self, "fused_silu_mul_int8_quant_enabled", False))
         and _lightop_fuse_silu_mul_clamp_quant is not None
         and getattr(
             self.quant_method,
@@ -109,7 +115,7 @@ def supports_fused_silu_mul_fp8_quant_input(self) -> bool:
     return bool(
         (
             getattr(self, "_dsv41_shared_fp8_silu", None) is not None
-            or (_use_fused_silu_mul_fp8_quant and _lightop_fuse_silu_mul_fp8_quant is not None)
+            or ((_use_fused_silu_mul_fp8_quant or getattr(self, "fused_silu_mul_fp8_quant_enabled", False)) and _lightop_fuse_silu_mul_fp8_quant is not None)
         )
         and getattr(
             getattr(self, "scheme", None),
@@ -129,6 +135,13 @@ def forward(
     output_tensor=None,
     input_quant_args=None,
 ):
+    quantized_only = isinstance(input_, Int8QuantizedInput)
+    if quantized_only:
+        if not self.input_is_parallel or N.get_forward().sp_active:
+            raise ValueError("INT8 operand requires a local row input without SP")
+        if input_quant_args is not None or output_tensor is not None:
+            raise ValueError("Conflicting INT8 row operands")
+        input_quant_args = (input_.q, input_.scale)
     tp_rank, tp_size = N.get_group_rank_size(self.tp_group)
     if self.input_is_parallel:
         input_parallel = input_
@@ -298,12 +311,8 @@ def forward(
 
     return output, output_bias
 def around_row_forward(original, layer, *args, **kwargs):
-    extended = bool(kwargs) and (
-        "use_fused_silu_mul_quant" in kwargs
-        or "use_fused_silu_mul_fp8_quant" in kwargs
-        or "input_quant_args" in kwargs
-        or "swiglu_limit" in kwargs
-    )
+    extended = any(name in kwargs for name in ("use_fused_silu_mul_quant", "use_fused_silu_mul_fp8_quant", "input_quant_args", "swiglu_limit"))
+    extended = extended or isinstance(args[0] if args else kwargs.get("input_"), Int8QuantizedInput)
     source_positional = len(args) > 4 or (len(args) == 4 and isinstance(args[3], (bool, type(None))))
     if _IS_HCU and (extended or source_positional):
         return forward(layer, *args, **kwargs)

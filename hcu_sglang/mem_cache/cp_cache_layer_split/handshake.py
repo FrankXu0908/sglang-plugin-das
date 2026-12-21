@@ -9,9 +9,11 @@ def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:
     if 2 not in ratios or str(get_spec().speculative_algorithm).upper() != "DSPARK":
         return None
 
-    from sglang.srt.disaggregation.base.conn import StateType
+    from hcu_sglang.disagg.protocol import StateType
 
-    if kv_args.state_types.count(StateType.SWA) != 2:
+    window_count = kv_args.state_types.count(StateType.DSV41_SWA_WINDOW)
+    swa_count = kv_args.state_types.count(StateType.SWA)
+    if (window_count, swa_count) not in ((0, 2), (1, 1)):
         raise RuntimeError(
             "DeepSeek-V4.1 DSpark PD requires target and draft SWA state"
         )

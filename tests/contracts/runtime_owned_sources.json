@@ -1275,8 +1275,34 @@
       "target": "hcu_sglang/layers/quantization/quant_ops.py",
       "source": "python/sglang/srt/layers/quantization/compressed_tensors/quant_ops.py",
       "source_sha256": "3bca0050f22b43b6cc084f6f2f6ff1a9e73fc094e2247307463d0b5d796e23da",
-      "target_sha256": "201d294acf5273537d12e21633de8dbd398886b8053bd1ab92a9da27b5100da7",
+      "target_sha256": "bf21eef65158ea6abc11248b44cb84a0329b0dec241ef8dd5d16a83eb0689ac4",
       "reverse_replacements": [
+        [
+          "import os\n",
+          ""
+        ],
+        [
+          "@functools.lru_cache(maxsize=8)\ndef _dsv41_prefill_arch(device: torch.device) -> tuple[str, int]:\n    props = torch.cuda.get_device_properties(device)\n    return props.gcnArchName.split(\":\", 1)[0], props.multi_processor_count\n\n\ndef _dsv41_prefill_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias, best_config):\n    if (\n        bias is not None or out_dtype != torch.bfloat16\n        or a.ndim != 2 or b.ndim != 2\n        or a.dtype != torch.int8 or b.dtype != torch.int8\n        or not a.is_cuda or b.device != a.device\n        or not a.is_contiguous()\n        or os.getenv(\"LIGHTOP_GEMM_W8A8_SMOOTH\", \"1\") != \"1\"\n        or not os.getenv(\"HIPBLASLT_TENSILE_LIBPATH\")\n    ):\n        return None\n\n    try:\n        from lightop import gemmopt\n        from lightop._lmslim_native.quantize import quant_ops as lightop_quant\n    except ImportError:\n        return None\n\n    if not getattr(lightop_quant, \"use_lightop\", False):\n        return None\n\n    m, k = a.shape\n    n = b.shape[1]\n    channelwise_shape = (m, k, n) == (4096, 1280, 32768)\n    if (\n        not channelwise_shape\n        and (m, k, n) not in getattr(gemmopt, \"_W8A8_SMOOTH_GFX936_CACHED_ALGOS\", ())\n    ):\n        return None\n    if (\n        b.shape[0] != k or b.stride() != (1, k)\n        or scale_a.shape != (m, 1) or scale_b.shape != (n, 1)\n        or scale_a.dtype != torch.float32 or scale_b.dtype != torch.float32\n        or scale_a.device != a.device or scale_b.device != a.device\n        or not scale_a.is_contiguous() or not scale_b.is_contiguous()\n    ):\n        return None\n\n    arch = _dsv41_prefill_arch(a.device)\n    if arch != (\"gfx936\", 80) and not (\n        arch == (\"gfx938\", 64) and channelwise_shape and best_config is None\n    ):\n        return None\n    with torch.cuda.device(a.device):\n        if channelwise_shape:\n            channelwise = getattr(lightop_quant, \"hipblaslt_w8a8_channelwise_gemm\", None)\n            if channelwise is not None:\n                ok, output = channelwise(\n                    a, b.t(), scale_a, scale_b, m, n, k, \"NT\", out_dtype\n                )\n                if ok:\n                    return output.view(m, n)\n            if arch == (\"gfx938\", 64):\n                return None\n        if m <= 16:\n            warps, nperblock, kperwarp, splitk, use_n_warps, tuned = (\n                gemmopt.w8a8_smooth_quant_config(m, n, k)\n            )\n            if tuned:\n                return gemmopt.op.gemm_w8_a8_smooth_colmajor(\n                    a, b, scale_a, scale_b, bias, out_dtype,\n                    warps, nperblock, kperwarp, splitk, use_n_warps,\n                )\n        elif not gemmopt.isNOt_exist_co_dir():\n            tuned, slide = gemmopt.w8a8_smooth_asm_config(m, n, k)\n            return gemmopt.op.gemm_w8a8_smooth_asm(\n                a, b, scale_a, scale_b, bias, out_dtype, m, n, k, tuned, slide\n            )\n        return lightop_quant.matmul_int8(a, scale_a, b, scale_b, out_dtype, best_config)\n\n\n",
+          ""
+        ],
+        [
+          "    *,\n    dsv41_prefill: bool = False,\n",
+          ""
+        ],
+        [
+          "    if dsv41_prefill:\n        output = _dsv41_prefill_scaled_mm(\n            a, b, scale_a, scale_b, out_dtype, bias, best_config\n        )\n        if output is not None:\n            return output\n",
+          ""
+        ],
+        [
+          "    return matmul_int8\n\ndef triton_scaled_mm(",
+          "    return matmul_int8\n\n\ndef triton_scaled_mm(",
+          "once"
+        ],
+        [
+          "                pass\n\n\n    # For a batch wider than 16 tokens",
+          "                pass\n\n    # For a batch wider than 16 tokens",
+          "once"
+        ],
         [
           "import torch\nfrom sglang.srt.environ import envs\n",
           "import torch\n"
@@ -1301,6 +1327,14 @@
           "    _, out = quant_ops.hipblaslt_w8a8_gemm(\n        a, b, scale_a, scale_b, m, n, k, \"NT\", out_dtype\n    )\n    if bias is not None:\n        out.add_(bias)\n    return out\n",
           "    _, out = quant_ops.hipblaslt_w8a8_gemm(\n        a, b, scale_a, scale_b, m, n, k, \"NT\", out_dtype\n    )\n    return out\n",
           "once"
+        ],
+        [
+          "\n\n@functools.lru_cache(maxsize=1)\ndef _lightop_triton_int8_mm():\n    \"\"\"lightop's Triton INT8 GEMM, or None when the installed lightop does not\n    ship it.\n\n    It is the kernel lightop's own `triton_scaled_mm` falls back to whenever its\n    dispatcher declines a shape (`lightop._lmslim_native.layers.gemm.int8_utils`).\n    \"\"\"\n    try:\n        from lightop._lmslim_native.layers.gemm.int8_utils import matmul_int8\n    except Exception:\n        return None\n    return matmul_int8\n",
+          ""
+        ],
+        [
+          "\n    # For a batch wider than 16 tokens lightop's dispatcher hands the product to\n    # the same smooth ASM kernel whatever K is (lightop gemmopt.gemm_w8a8_smooth,\n    # its m > 16 branch). The kernel is wrong there whenever K does not make\n    # complete 256-wide tiles, over a range of batch widths that depends on N:\n    # in CI image sglang:1.0.0-...-20261218-2204 (lightop 0.6.0), at N = 4096\n    # and K = 192 a batch of 17..32 tokens comes back not finite; N = 2048 goes\n    # wrong up to 64 tokens, N = 1024 up to 128, and K = 384 (one tile and a\n    # half) is wrong up to N = 2048. Hy3 at TP8 meets the first case on every\n    # request of 17..32 tokens -- the shared expert's down projection is\n    # K = 192 (1536 / 8) -- and answers with garbage. So hold the dispatcher to\n    # the rule of the plugin's own call above, complete K tiles, and give the\n    # rest the Triton kernel lightop itself falls back to. Batches of at most 16\n    # tokens never reach the ASM kernel and keep their way.\n    triton_int8_mm = _lightop_triton_int8_mm() if _is_hcu else None\n    if (\n        triton_int8_mm is not None\n        and a.dim() == 2\n        and b.dim() == 2\n        and a.shape[0] > 16\n        and b.shape[0] % 256 != 0\n    ):\n        out = triton_int8_mm(a, scale_a, b, scale_b, out_dtype, best_config)\n        if bias is not None:\n            out += bias\n        return out\n",
+          ""
         ]
       ],
       "source_header_lines": [
@@ -1379,8 +1413,28 @@
       "target": "hcu_sglang/mem_cache/cp_cache_layer_split/transfer.py",
       "source": "python/sglang/srt/mem_cache/cp_cache_layer_split/transfer.py",
       "source_sha256": "5eb6b333d33fc6c629c25c68aad1513d96cf83ed172b0cd234744f5bdfa98216",
-      "target_sha256": "3c90e6d8bc0aa9b47a36847420ce62576b1f3f6b9e009dc6d576225ebbd42224",
+      "target_sha256": "7342692ca5835f00a14b1edd107bdf200d70e5c4f21dc6f4ef11ce9d5f6f8b09",
       "reverse_replacements": [
+        [
+          "from hcu_sglang.disagg.protocol import StateType",
+          "from sglang.srt.disaggregation.base.conn import StateType"
+        ],
+        [
+          "def window_transfer_buf_infos(window):\n    \"\"\"One PD item is a whole request ring, including its position tags.\n\n    Exclude the zero/sink page. The destination's request slot can differ\n    from the source's; both use the same page-aligned ring capacity.\n    \"\"\"\n    data_ptrs, data_lens, item_lens = [], [], []\n    pages_per_slot = window.capacity // window.page_size\n    for buf in window.state.kv_buffer:\n        item_bytes = pages_per_slot * buf[0].nbytes\n        data_ptrs.append(buf.data_ptr())\n        data_lens.append(window.num_slots * item_bytes)\n        item_lens.append(item_bytes)\n    for tags in window.tags:\n        item_bytes = window.capacity * tags.element_size()\n        data_ptrs.append(tags.data_ptr())\n        data_lens.append(window.num_slots * item_bytes)\n        item_lens.append(item_bytes)\n    return data_ptrs, data_lens, item_lens\n\n\n",
+          ""
+        ],
+        [
+          "    swa_seen = pool.request_window is not None and not pool.get_state_transfer_layout()\n",
+          "    swa_seen = False\n"
+        ],
+        [
+          "        elif state_type == StateType.DSV41_SWA_WINDOW:\n            layer_ids = list(pool.get_swa_window_layer_ids())\n            if len(layer_ids) != len(pool.request_window.state.kv_buffer):\n                raise RuntimeError(\"SWA request-window layer descriptors are incomplete\")\n            layout = [(family, layer) for family in (\"dsv41_swa_window_kv\", \"dsv41_swa_window_tags\")\n                      for layer in layer_ids]\n",
+          ""
+        ],
+        [
+          "                f\"V4 state {state_type.value}: {len(layout)} descriptors for {len(ptrs)} buffers; \"\n                f\"components={kv_args.state_types}, sizes={list(map(len,kv_args.state_data_ptrs))}, \"\n                f\"layout={layout[:3]}\"\n",
+          "                \"V4 state transfer descriptors do not match allocated buffers\"\n"
+        ],
         [
           "from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool",
           "from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool"
@@ -1398,8 +1452,17 @@
       "target": "hcu_sglang/mem_cache/cp_cache_layer_split/utils.py",
       "source": "python/sglang/srt/mem_cache/cp_cache_layer_split/utils.py",
       "source_sha256": "ebc80c484f4abbb729a3c32853e14c63b38e1b0c14689a72f28ac8a1679ecec8",
-      "target_sha256": "ebc80c484f4abbb729a3c32853e14c63b38e1b0c14689a72f28ac8a1679ecec8",
-      "reverse_replacements": [],
+      "target_sha256": "b1f237b079b74b720a51cc84f04baf4319addf007cd276fbe637affe6d43d328",
+      "reverse_replacements": [
+        [
+          "from hcu_sglang.config import cp_cache_layer_split_enabled\n",
+          ""
+        ],
+        [
+          "        and cp_cache_layer_split_enabled()\n",
+          "        and model_runner.server_args.enable_cp_cache_layer_split\n"
+        ]
+      ],
       "source_header_lines": [],
       "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },

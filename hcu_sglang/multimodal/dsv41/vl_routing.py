@@ -19,12 +19,41 @@ from sglang.srt.utils import is_cuda
 from hcu_sglang.utils.detection import is_hcu
 
 
+def batch_uses_vl_routing(gate, forward_batch) -> bool:
+    """Whether this batch's router must take the per-token VL bias.
+
+    Only an extend batch that carries image inputs holds image tokens; for every
+    other batch ``vision_topk`` would select the routed bias on every row, so the
+    ordinary (on HCU, fused) top-k is both equivalent and the validated path.
+    Mirrors the condition the HIP router already applies.
+    """
+    if getattr(gate, "e_score_correction_bias_vl", None) is None:
+        return False
+    if forward_batch is None:
+        return True
+    return (
+        forward_batch.forward_mode.is_extend_without_speculative()
+        and forward_batch.contains_image_inputs()
+    )
+
+
 def _scale_fused_shared_weights(weights, num_fused_shared_experts, scaling_factor):
     # Standard EP replicates the fused shared expert on every rank and all-reduces,
     # so the shared columns carry a 1/ep_size factor.
     if num_fused_shared_experts and scaling_factor is not None:
         weights[:, -num_fused_shared_experts:] *= scaling_factor
     return weights
+
+
+def _num_shared_topk_slots(config) -> int:
+    # Newer TopKConfig carries the shared-slot count as num_shared_topk_slots;
+    # legacy configs (and SimpleNamespace test doubles) still expose it as
+    # num_fused_shared_experts. Prefer the new field, fall back without
+    # masking a present-but-zero new field.
+    slots = getattr(config, "num_shared_topk_slots", None)
+    if slots is None:
+        return getattr(config, "num_fused_shared_experts", 0) or 0
+    return slots
 
 
 def vision_topk(
@@ -35,7 +64,7 @@ def vision_topk(
     expert_location_dispatch_info=None,
 ):
     config = moe.topk.topk_config
-    num_fused_shared_experts = config.num_fused_shared_experts
+    num_fused_shared_experts = _num_shared_topk_slots(config)
     use_mega_moe = get_moe_a2a_backend().is_megamoe()
     if num_fused_shared_experts and not use_mega_moe:
         # This path bypasses _post_process_topk_ids, which appends the per-rank slots.
@@ -84,14 +113,14 @@ def vision_topk(
             config.routed_scaling_factor,
             config.apply_routed_scaling_factor_on_output,
         )
-        weights = _scale_fused_shared_weights(
+        weights, indices = _finish_vision_topk(
+            moe,
+            logits,
             weights,
-            num_fused_shared_experts,
-            config.fused_shared_experts_scaling_factor,
+            indices,
+            num_token_non_padded,
+            expert_location_dispatch_info,
         )
-        if num_token_non_padded is not None:
-            _mask_topk_ids_padded_region(indices, num_token_non_padded)
-            _zero_topk_weights_padded_region(weights, num_token_non_padded)
         return StandardTopKOutput(weights, indices, logits)
 
     if is_cuda():
@@ -190,9 +219,8 @@ def _finish_vision_topk(
 ):
     config = moe.topk.topk_config
     use_mega_moe = get_moe_a2a_backend().is_megamoe()
-    if use_mega_moe:
-        # Use the same EPLB mapping, recording and home-rank shared slots as
-        # ordinary top-k before handing physical expert IDs to MegaMoE.
+    if use_mega_moe or expert_location_dispatch_info is not None:
+        # Use the ordinary top-k mapping before dispatch to physical experts.
         indices, weights, recorder_ids = _post_process_topk_ids(
             indices,
             weights,
@@ -202,13 +230,15 @@ def _finish_vision_topk(
             num_token_non_padded=num_token_non_padded,
             expert_location_dispatch_info=expert_location_dispatch_info,
             padded_rows_masked=padded_rows_masked,
+            shared_experts_already_appended=True,
         )
         if (
-            config.num_fused_shared_experts
+            use_mega_moe
+            and _num_shared_topk_slots(config)
             and config.apply_routed_scaling_factor_on_output
         ):
             # MegaMoE applies no post-expert scale when it is already in top-k.
-            weights[:, -config.num_fused_shared_experts :] = 1.0
+            weights[:, -_num_shared_topk_slots(config) :] = 1.0
         if recorder_ids is not None:
             get_global_expert_distribution_recorder().on_select_experts(
                 topk_ids=recorder_ids
@@ -216,13 +246,13 @@ def _finish_vision_topk(
     else:
         weights = _scale_fused_shared_weights(
             weights,
-            config.num_fused_shared_experts,
+            _num_shared_topk_slots(config),
             config.fused_shared_experts_scaling_factor,
         )
     # Shared-slot remapping can overwrite padded weights; mask last so idle
     # and partially padded DP ranks never dispatch a phantom shared expert.
     if num_token_non_padded is not None and (
-        not padded_rows_masked or (use_mega_moe and config.num_fused_shared_experts)
+        not padded_rows_masked or (use_mega_moe and _num_shared_topk_slots(config))
     ):
         _mask_topk_ids_padded_region(indices, num_token_non_padded)
         _zero_topk_weights_padded_region(weights, num_token_non_padded)

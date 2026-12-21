@@ -1,6 +1,7 @@
 import functools
 import importlib.util
 import logging
+import os
 from typing import Optional
 import torch
 from sglang.kernels.jit.utils import cache_once
@@ -19,6 +20,9 @@ _HCU_AUTO_N256_SGL_PROFILE_K = 4096
 _AUTO_AITER_DISABLED = False
 _AUTO_SGL_DISABLED = False
 _HIP_BF16_OUT_DTYPE_SUPPORTED: Optional[bool] = None
+_HCU_NN_WEIGHT_CACHE_ATTR = "_sglang_hcu_nn_weight_cache"
+_HCU_ROCBLAS_NN_MIN_OUT_FEATURES = 128
+_HCU_ROCBLAS_NN_ENABLED = _is_hcu and get_bool_env_var("SGLANG_HCU_ROCBLAS_NN", "true")
 _HPC_GEMM_WEIGHT_CACHE_ATTR = '_sglang_bf16xfp32_weight_cache'
 _HPC_GEMM_WEIGHT_SCALE = 1.0 / 256.0
 _hpc_gemm_enabled = False
@@ -96,6 +100,52 @@ def _hip_bf16_out_dtype_error(exc: BaseException) -> bool:
     message = str(exc).lower()
     return 'out_dtype' in message or 'not implemented' in message
 
+def prepare_hcu_nn_weight(y: torch.Tensor, *, refresh: bool = False) -> Optional[torch.Tensor]:
+    """Return a cached contiguous (K, M) BF16 transpose of (M, K) weight `y`
+    so `torch.mm(x, y_t)` dispatches rocBLAS `NN` (`Cijk_Ailk_Bljk_BBH`) instead of `TN`.
+    """
+    if not _HCU_ROCBLAS_NN_ENABLED:
+        return None
+    if (
+        not isinstance(y, torch.Tensor)
+        or not y.is_cuda
+        or y.device.type == "meta"
+        or y.dtype != torch.bfloat16
+        or y.dim() != 2
+        or not y.is_contiguous()
+        or y.requires_grad
+        or y.shape[0] < _HCU_ROCBLAS_NN_MIN_OUT_FEATURES
+    ):
+        return None
+
+    cache_key = (
+        y.data_ptr(),
+        tuple(y.shape),
+        tuple(y.stride()),
+        y.device.index,
+        y.dtype,
+    )
+    cache = getattr(y, _HCU_NN_WEIGHT_CACHE_ATTR, None)
+    if cache is not None and cache[0] == cache_key:
+        if refresh:
+            with torch.no_grad():
+                cache[1].copy_(y.t())
+        version = None if y.is_inference() else y._version
+        y._hcu_nn = (y.data_ptr(), version, cache[1])
+        return cache[1]
+
+    # Never allocate into a CUDA/HIP graph private pool during stream capture.
+    if torch.cuda.is_current_stream_capturing():
+        return None
+
+    with torch.no_grad():
+        y_t = y.t().contiguous()
+    setattr(y, _HCU_NN_WEIGHT_CACHE_ATTR, (cache_key, y_t))
+    version = None if y.is_inference() else y._version
+    y._hcu_nn = (y.data_ptr(), version, y_t)
+    return y_t
+
+
 def prepare_hcu_nn_weights(model):
     """Prepare readonly NN operands locally after model loading or IPC attach."""
     import os
@@ -109,14 +159,7 @@ def prepare_hcu_nn_weights(model):
             and getattr(module, "bias", None) is None
         ):
             continue
-        weight = getattr(module, "weight", None)
-        if (isinstance(weight, torch.Tensor) and weight.is_cuda
-                and weight.dtype == torch.bfloat16 and weight.ndim == 2
-                and weight.shape[0] >= 128 and weight.is_contiguous() and not weight.requires_grad):
-            # post_load_weights also runs after a reload. Rebuild even if an
-            # in-place loader kept the old pointer.
-            version = None if weight.is_inference() else weight._version
-            weight._hcu_nn = (weight.data_ptr(), version, weight.t().contiguous())
+        prepare_hcu_nn_weight(getattr(module, "weight", None), refresh=True)
 
 
 def _nn_operand(weight):

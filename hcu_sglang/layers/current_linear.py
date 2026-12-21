@@ -18,6 +18,7 @@ from hcu_sglang.utils.detection import is_hcu
 
 _IS_HCU = is_hcu()
 from hcu_sglang.layers.fused_rms_quant import (
+    Int8PerTokenInput,
     fused_rms_norm_per_token_quant as lm_faster_rmsquant,
 )
 
@@ -66,6 +67,11 @@ def replicated_forward(
     input_quant_args: N.Optional[N.Tuple[N.torch.Tensor, N.torch.Tensor]] = None,
     rms_norm_eps: N.Optional[float] = None,
 ) -> N.Tuple[N.torch.Tensor, N.Optional[N.torch.Tensor]]:
+    if isinstance(x, Int8PerTokenInput):
+        if input_quant_args is not None:
+            raise ValueError("Conflicting INT8 operands")
+        input_quant_args = (x.q, x.scale)
+        x = x.x
     if quant_args is not None:
         if input_quant_args is not None:
             raise ValueError("Specify only one prequantized input argument")
@@ -223,6 +229,11 @@ def column_forward(
     update_hd=True,
     input_quant_args=None,
 ):
+    if isinstance(input_, Int8PerTokenInput):
+        if input_quant_args is not None:
+            raise ValueError("Conflicting INT8 operands")
+        input_quant_args = (input_.q, input_.scale)
+        input_ = input_.x
     bias = self.bias if not self.skip_bias_add else None
 
     if input_quant_args is not None or (
@@ -320,6 +331,11 @@ def merged_forward(
     update_hd: N.Optional[bool] = True,
     input_quant_args: N.Optional[N.Tuple[N.torch.Tensor, N.torch.Tensor]] = None,
 ):
+    if isinstance(input_, Int8PerTokenInput):
+        if input_quant_args is not None:
+            raise ValueError("Conflicting INT8 operands")
+        input_quant_args = (input_.q, input_.scale)
+        input_ = input_.x
     if input_quant_args is not None:
         return super(N.MergedColumnParallelLinear, self).forward(input_, input_quant_args=input_quant_args)
     if _use_fused_rms_quant and rms_weight is not None:

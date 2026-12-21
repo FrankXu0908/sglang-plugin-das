@@ -1,0 +1,360 @@
+{
+  "schema_version": 1,
+  "scope": "DSV4.1 Flash W4A8 decode implementation; CPU contracts only",
+  "created": "2026-11-22",
+  "official_sha": "baa9befa381511cd4d56f83980951e5a45fffc6d",
+  "das_sha": "ee0cfdbdd553f036c89a3492deddb831493e002e",
+  "plugin_base_sha": "8770e008311cecf195b53d264c9e588ab8aa9104",
+  "adapter_base_sha": "bcec3e046cb5835410d0c8ab5503acbfdf0a3e9c",
+  "source_dirty": [
+    "docs/internal/README_BF16_FLASHMLA.md",
+    "python/sglang.zip (untracked)"
+  ],
+  "source_policy": "Committed blobs only; dirty source files and ZIP excluded; source remains unchanged",
+  "adapter_preserved_dirty": [
+    "hcu_adapter/flashinfer/__init__.py",
+    "sgl_kernel/sampling.py",
+    "skills/hcu-adapter-dev/references/shadow-matrix.md",
+    "tests/kernels/test_sampling.py"
+  ],
+  "source_files": [
+    {
+      "path": "python/sglang/srt/layers/moe/ep_moe/layer.py",
+      "blob": "be2a6e7302a56332e0096437d4732a1ae2f7199b",
+      "sha256": "37e3470a2c52a0fc80339bfd317397a578ebb74148fe7cf6bd755ab8fec6c560",
+      "targets": [
+        "hcu_sglang/layers/moe/deepep_w4a8.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/kernels/ops/gemm/dsv41_int8.py",
+      "blob": "51c696f1dd1c7b91d5eb4ae3bdf27e77284ffa04",
+      "sha256": "a9f8e6f98ae81eb8d11e252884f074d68b162fc90b4082b96c46bffe1282dfce",
+      "targets": [
+        "hcu_sglang/layers/quantization/dsv41_int8_service.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/kernels/aot/csrc/gemm/int8_gemm_kernel.cu",
+      "blob": "6e59caf977d17c2b890406ef03e95326ff075c4f",
+      "sha256": "4cc483ef2dfbed5e9eca29107d9f09c378df221054fc3de809c9408ef0e6a37c",
+      "targets": [
+        "adapter-das:sgl_kernel/csrc/dsv41_int8.cu",
+        "adapter-das:sgl_kernel/dsv41_int8.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/layers/quantization/w8a8_int8.py",
+      "blob": "0d99fd894708c1774fc8902e2bfb4433b1f5a47d",
+      "sha256": "c16bab826cebfe29c52f91f8034e6b0e2b37821c624cb4432e6b1c514bb5fe52",
+      "targets": [
+        "hcu_sglang/layers/quantization/channelwise_int8.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/layers/fused_rms_quant.py",
+      "blob": "32564359e96882fbe40c1ed3dd20ba763cef4f30",
+      "sha256": "e536d3cba10e41ea1670f81736aacc87ad2ec0457785fbb4ea88d72d6d886990",
+      "targets": [
+        "hcu_sglang/layers/fused_rms_quant.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/layers/linear.py",
+      "blob": "f3212ff6c428b650225bfcad76cc8bff3750b245",
+      "sha256": "aa772d169e06366fc9400fc039e68ebfd689f57501127b51cc85db66250617a0",
+      "targets": [
+        "hcu_sglang/layers/current_linear.py",
+        "hcu_sglang/layers/row_fusion.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py",
+      "blob": "89cf81c1aa15f48a9ca04828ccacdaa386fe6907",
+      "sha256": "453da6ce6e6d2d896d02aeca9a10898bc994c0469630923cf9ec875dabc76fa7",
+      "targets": [
+        "hcu_sglang/layers/quantization/compressed_int8.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w8a8_int8.py",
+      "blob": "1806deba92482820d45432d8b5c055a8365d31fe",
+      "sha256": "4bb1b147dfd9b29f5d53b2c14beaf45d764a3d4d0783fd3720daf996981ccdda",
+      "targets": [
+        "hcu_sglang/layers/quantization/compressed_int8.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/models/deepseek_v4.py",
+      "blob": "96153703a1402c408008078e62aa72d466ca23f6",
+      "sha256": "0f0cc198da760b381c12b9a860f2036307800a84d425521afe7bf5d9581f3aa9",
+      "targets": [
+        "hcu_sglang/models/deepseek/current_v4/attention.py",
+        "hcu_sglang/models/deepseek/current_v4/execution/core.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/models/deepseek_v4_dspark.py",
+      "blob": "23bdfdb33bfcf2c6dcdcd9e10fc44fee9a297661",
+      "sha256": "2be445ebf6d85e39869d41f707e2ea6f51002790fb9a54f38ea68af828b9ea62",
+      "targets": [
+        "hcu_sglang/models/deepseek/current_v4/dspark.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/models/deepseek_common/amd/deepseek_v4_hip.py",
+      "blob": "1fbac954f2923a61946bae35a42db0d7dfaae618",
+      "sha256": "90b81930ddbea0ed10f40c70befe49247dec814e8ca1b9de7544eb753de857fc",
+      "targets": [
+        "hcu_sglang/models/deepseek/current_v4/execution/hip.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/models/deepseek_common/amd/deepseek_v4_fused_mhc.py",
+      "blob": "af4a524c8a02f6c513dea246fa01b6fd8df5a8d6",
+      "sha256": "cb45df2cc3974954f4af7fe13fce17b4ee92497b19fe235c9934a8d9d4b5cd30",
+      "targets": [
+        "hcu_sglang/models/deepseek/current_v4/execution/fused_mhc.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/kernels/ops/layernorm/mhc_boundary_hip.py",
+      "blob": "aed7eab4f233316bcb0d1fed7b9c2ae6aae5b04d",
+      "sha256": "26a9ae75189d5519f761974a836007d77e51d8fb74694c4b4ab77e5a9d87fea2",
+      "targets": [
+        "hcu_sglang/models/deepseek/current_v4/hcu_backend/mhc_boundary_hip.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/models/deepseek_v4_mhc.py",
+      "blob": "03ac2368ae2286571e71d5371951c323acf15d02",
+      "sha256": "6fe0ecc200442db6c9d465fb2d38c4f8dac9ec71683434a7d5d7a65959697d22",
+      "targets": [
+        "hcu_sglang/models/deepseek/current_v4/execution/mhc.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/layers/attention/deepseek_v4_backend.py",
+      "blob": "4be3db5aa60dad3707c0f03f1f16236bea672657",
+      "sha256": "d554b6d2f7c2148a7fecb42ec0c9c07a3e70f3966da336b602769d125b86496a",
+      "targets": [
+        "hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/layers/attention/dsv4/dsv41_sparse.py",
+      "blob": "fcfd17b3d2d86d0bafc6183cf472d540f4e616af",
+      "sha256": "f3bab6ee85ec88e20196d3b648c0f5c676b89c10b7cc150cf9f1540c92144038",
+      "targets": [
+        "hcu_sglang/models/deepseek/current_v4/hcu_backend/dsv41_sparse.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/kernels/ops/attention/dsv4/fp4_indexer_rope_hcu.py",
+      "blob": "6d738c4a6c8998ce0f877ccaef0c5b3b6f9aaf12",
+      "sha256": "73e6b39f5812e4967801a78cec9006a113c9338cc27fab59a62b686b9c2a637a",
+      "targets": [
+        "hcu_sglang/models/deepseek/current_v4/hcu_backend/fp4_indexer_rope_hcu.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/kernels/ops/attention/dsv4/fp4_indexer.py",
+      "blob": "c82ca92bb02c5fcd1597f71e43b93277ac1102cb",
+      "sha256": "457f18a6b09c55ff02f804533d8fc62de6f6a690375f1a1d06a1b3e16da74364",
+      "targets": [
+        "hcu_sglang/models/deepseek/current_v4/hcu_backend/fp4_indexer.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/layers/moe/topk.py",
+      "blob": "f4a2df00ccc077682dd763f211d852aadf67d3ab",
+      "sha256": "1ecce62a4b4ee1d5cfab02b832303d0ad328d4fb540b3f3421122e123c2770f1",
+      "targets": [
+        "hcu_sglang/layers/moe/topk_source.py",
+        "hcu_sglang/layers/moe/routing.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/models/deepseek_v2.py",
+      "blob": "07d77196fe50b0bc9faebe142f1e7aa3b93e731e",
+      "sha256": "ea3d10092baebd75cd6780428993a39e75dcda64996bc35d9e207ab9089e2e50",
+      "targets": [
+        "hcu_sglang/models/deepseek/deepseek_v2/methods/moe.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/layers/engram.py",
+      "blob": "4a576f93e88fd8db7bf422f068b5de00f009275e",
+      "sha256": "081ee60f939206dbc8dad5b56df329559139a29b6be56991790d72aefec03471",
+      "targets": [
+        "hcu_sglang/layers/engram.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    },
+    {
+      "path": "python/sglang/srt/environ.py",
+      "blob": "6fdc6bb5c61c292474e5b8fbfd4ac7a62a8dd7d2",
+      "sha256": "68911f6cd294a9998d60a882f455a1255b226b94294a264a57ae3ced1d9fb2ed",
+      "targets": [
+        "hcu_sglang/environ.py"
+      ],
+      "scope": "selected decode symbols; not whole-file equivalence"
+    }
+  ],
+  "target_hashes": {
+    "hcu_sglang/layers/moe/deepep_w4a8.py": {
+      "sha256_lf": "da3c007fb5080e4ef883d56084ea1b2e46b409c2a3b427f25aea3796d103ae17"
+    },
+    "hcu_sglang/layers/quantization/dsv41_int8_service.py": {
+      "sha256_lf": "7cf3bfd3910e75c4e761ae71e4c7c9c5c77c9d7a2dc5ae860055eaba9b34c57b"
+    },
+    "adapter-das:sgl_kernel/csrc/dsv41_int8.cu": {
+      "sha256_lf": "4126a397c0d765ca2b384caaa50db9a3bfdd5ee6a3bdb88a90117ceb45fd5aa8"
+    },
+    "adapter-das:sgl_kernel/dsv41_int8.py": {
+      "sha256_lf": "1a515ff90a1506b082c9e6c47fa370b026e0accd7d8bce761cac88976d8b6df4"
+    },
+    "hcu_sglang/layers/quantization/channelwise_int8.py": {
+      "sha256_lf": "134a348a6408fbe9e70eae5605eed6b1dd1d78a2a9f71061fcfc824f41183ff7"
+    },
+    "hcu_sglang/layers/fused_rms_quant.py": {
+      "sha256_lf": "bc303d6486d912bfb46683ea477d218b6516712b464e8b01e1e271b09d0d46eb"
+    },
+    "hcu_sglang/layers/current_linear.py": {
+      "sha256_lf": "9c5ef50110b2e14af3f1a337bb08003855168101db0b0a52b7cf9eaf0a76a606"
+    },
+    "hcu_sglang/layers/row_fusion.py": {
+      "sha256_lf": "e27e5573e3d1636832ef9eeec47b406ca726e6f518bea31d83e4b479b95bf2cb"
+    },
+    "hcu_sglang/layers/quantization/compressed_int8.py": {
+      "sha256_lf": "13e6bd78dd7265cdf83e6e294d508efe0989119b34fe42167b25ef8e9efab792"
+    },
+    "hcu_sglang/models/deepseek/current_v4/attention.py": {
+      "sha256_lf": "85ef5f17b6a1ae0b4aefb634c3631d9aa5f4872b7469c4c5afb7281aa18075b4"
+    },
+    "hcu_sglang/models/deepseek/current_v4/execution/core.py": {
+      "sha256_lf": "3cead96bb9fe59a1d7fdacae43554becdbe6b87454ba9f34f3d6cad74912406b"
+    },
+    "hcu_sglang/models/deepseek/current_v4/dspark.py": {
+      "sha256_lf": "a9f4216544622f0cfe381cdf6ea2a261ffa5340f909ce8ad786ee3eb5c27000b"
+    },
+    "hcu_sglang/models/deepseek/current_v4/execution/hip.py": {
+      "sha256_lf": "8c40955e0d8b2f4d8e6381b3e33c916425d883eb18d6560e2be47ded029f378d"
+    },
+    "hcu_sglang/models/deepseek/current_v4/execution/fused_mhc.py": {
+      "sha256_lf": "0bc0ed6c792192510f80ddcfce8e2350d28c863668fc942b36c5905bb1f6dcb7"
+    },
+    "hcu_sglang/models/deepseek/current_v4/hcu_backend/mhc_boundary_hip.py": {
+      "sha256_lf": "b43c9f583a9ec38ec354b8449efc8e105aba07b49e1649c1f7f2e7ede3d8e295"
+    },
+    "hcu_sglang/models/deepseek/current_v4/execution/mhc.py": {
+      "sha256_lf": "b69a5d5ee305cec4fa818e4f20e5cdbe6af8056dc394330becfc56c26f153ba1"
+    },
+    "hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py": {
+      "sha256_lf": "8f9de5d51d2695cc131982340f056029076b3dad7eee19313696a6c14340d826"
+    },
+    "hcu_sglang/models/deepseek/current_v4/hcu_backend/dsv41_sparse.py": {
+      "sha256_lf": "0207c9fc069a4fbebcd8f1c904cb3e6b2fafa7efcadd247a51e0cf7a14dda8a5"
+    },
+    "hcu_sglang/models/deepseek/current_v4/hcu_backend/fp4_indexer_rope_hcu.py": {
+      "sha256_lf": "79736e8771a0ae18c98cd60631aa13d9a9fb0869e1f1c9aaf0bab92479647265"
+    },
+    "hcu_sglang/models/deepseek/current_v4/hcu_backend/fp4_indexer.py": {
+      "sha256_lf": "d9ba0b92f9b926341c60bf95fa451ab84f1d8a10623abc0ae7215678b27431c7"
+    },
+    "hcu_sglang/layers/moe/topk_source.py": {
+      "sha256_lf": "17af77ddf79f05382c37015ef783f223fd5d9752990cab84991022d9677662a1"
+    },
+    "hcu_sglang/layers/moe/routing.py": {
+      "sha256_lf": "430cfa664821ec697968aa970a3b3aaf76e9debe648ed2b7b03c8c1ef4535cdb"
+    },
+    "hcu_sglang/models/deepseek/deepseek_v2/methods/moe.py": {
+      "sha256_lf": "f27bc7bc702fb5818247779f750e5b8ed5304daca32a883c448bdc62eb5bba52"
+    },
+    "hcu_sglang/layers/engram.py": {
+      "sha256_lf": "b3d69602d9dab8601bca53f44afe8cd36d648d0e9cd5b01bc92ad4c30fe677da"
+    },
+    "hcu_sglang/environ.py": {
+      "sha256_lf": "577726f4f0161833f68a842e14bdfa7b31f70fbb9078b6fe70576eb25ec44171"
+    }
+  },
+  "official_selected_files": [
+    {
+      "path": "python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py",
+      "sha256": "3f375cc9e90c23134e6186edf61eef97462b93c4bd68f699163c95285d82a1e2",
+      "bytes": 58497
+    },
+    {
+      "path": "python/sglang/kernels/ops/quantization/rmsnorm_fake_quant_amd_gfx95.py",
+      "sha256": "1e483388027409083c09e989e07ae2315ded4d82011d63e913c5166f65a2376a",
+      "bytes": 7082
+    },
+    {
+      "path": "python/sglang/srt/layers/linear.py",
+      "sha256": "3ce31df0a8aab09ed8afa0ada8c0ce30ca207a748c02c3073d7f53648b9b7c3c",
+      "bytes": 80314
+    },
+    {
+      "path": "python/sglang/kernels/ops/quantization/int8_kernel.py",
+      "sha256": "83ec5f7efc8cb17f794b8fb08c2ce668270012847868706202a87f59bd53abd5",
+      "bytes": 5880
+    }
+  ],
+  "native_abi": [
+    "dsv41_int8_quantize_out",
+    "dsv41_int8_gemm_out",
+    "dsv41_int8_scale_out",
+    "dsv41_int8_prepare",
+    "dsv41_int8_gemm_packed",
+    "dsv41_int8_scale_packed",
+    "dsv41_int8_scale_scheduled"
+  ],
+  "adaptations": [
+    "Native ownership: adapter AOT or offline JIT, model scheduling and caches: plugin",
+    "Preserve EPD CP/MM and effective original fallback",
+    "Bridge official CT apply prequantized keyword gap",
+    "HCU hardware guard independent of framework CUDA facade",
+    "Static MegaGate requires declared provider keyword capabilities",
+    "Cold capture indexer capability misses are not cached",
+    "Fused WoA output is BF16-only; pitched quantized operand validated",
+    "Pitched quantization selects actual Torch HIP compiler independently of framework platform facade"
+  ],
+  "out_of_scope": [
+    "D4b/D5 TP-MoE Triton packed INT4",
+    "D10 prefill MegaMoE unpack",
+    "D14 CP inplace-cycle",
+    "BF16 checkpoint projection optimization outside W4A8 decode"
+  ],
+  "verified": [
+    "14 plugin AST-selected CPU dataflow/consumer contracts",
+    "4 adapter CPU native ABI contracts"
+  ],
+  "pending": [
+    "Full official+adapter+plugin loader and Hook application",
+    "HIP native build and wheel execution",
+    "Vendor numerical and changed-input Graph across source shapes",
+    "TP8/DP8/EP8 and DSPARK/EPD service",
+    "Accuracy and warmed performance A/B"
+  ],
+  "adapter_implementation_sha": "58c986d81a5f0079fbb5c895b81c6a5b69806c81"
+}

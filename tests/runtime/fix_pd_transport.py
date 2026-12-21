@@ -131,7 +131,7 @@ class PDTransportTests(unittest.TestCase):
         scope = ExitStack()
         self.addCleanup(scope.close)
         scope.enter_context(patch.dict(os.environ, {"SGLANG_DISAGGREGATION_THREAD_POOL_SIZE":"1", "SGLANG_DISAGGREGATION_QUEUE_SIZE":"1", "SGLANG_ENABLE_FAILED_SESSION_PROBE":"0", "SGLANG_DISAGG_STAGING_BUFFER":"0", "SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE":"0"}))
-        for mod in [C, NC, TC]:
+        for mod in [C, NC, TC, T]:
             scope.enter_context(patch.object(mod, "get_parallel", return_value=parallel))
         scope.enter_context(patch.object(C, "get_serving", return_value=S(host="127.0.0.1", port=port)))
         disagg = S(disaggregation_bootstrap_port=port, disaggregation_decode_allocation_policy="early")

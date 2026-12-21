@@ -219,6 +219,8 @@ LightOp 自行选择 launch，不套用旧 sgl_kernel 的 256-thread head 分块
 
 `SGLANG_HCU_W8A8_USE_LIGHTOP` 为插件布尔开关，默认 `False`。GLM CT W4A8 配方显式设置为 `1`，使既有 `triton_scaled_mm` 接口使用镜像内公共 LightOp 分发，跳过插件自行选择的 smooth ASM 快路径；公共接口内部仍可能使用 ASM。开关不改变输入 INT8 量化值、token scale、权重或输出 dtype；默认关闭及非 HCU 的行为保持原样。应在服务启动前设置，Graph 捕获后不要切换后端。
 
+两种取值下有一条相同的例外：K 不是 256 的整倍数且多于 16 token 的批不经公共分发，直接走镜像内 LightOp 的 Triton 内核。公共分发对这类批一律交给 smooth ASM 内核，而该内核在 K 不是完整 256 tile 时会算错——Hy3 TP8 的共享专家 down 投影是 N=4096、K=192，17–32 token 的请求整批得到非有限值。16 token 及以下的批不经过该内核，保持原路径；K 是 256 整倍数的形状不受影响。
+
 真实首层 Q-b 的两组八 rank 输入、权重和 scale 对照中，两套镜像的公共接口均逐元素重建原生输出；插件的 ASM 快路径有四个元素不同。该有限组件证据不证明所有 shape 或完整模型通过，后续分发和模型复测见[开发记录](hcu-sglang-development.md#2026-11-05-glm-ct-w4a8-的-w8a8-gemm-分发)。
 
 ## 8. GLM-5.3 FP8 prefill 的 K1 indirect-A 候选

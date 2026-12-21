@@ -656,21 +656,9 @@ def _run_mega_routed(
             None if getattr(moe.experts, "_skip_expert_location", False)
             else ExpertLocationDispatchInfo.init_new(layer_id=moe.layer_id)
         )
-        use_vision_topk = (
-            not moe.is_hash
-            and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
-        )
-        if use_vision_topk and _is_hcu and forward_batch is not None:
-            if (
-                forward_batch.forward_mode.is_extend_without_speculative()
-                and get_parallel().attn_dp_size == 1
-                and not get_is_capture_mode()
-                and forward_batch.input_embeds is None
-                and forward_batch.mm_input_embeds is None
-                and not forward_batch.contains_mm_inputs()
-            ):
-                use_vision_topk = False
-        if use_vision_topk:
+        from hcu_sglang.multimodal.dsv41.vl_routing import batch_uses_vl_routing
+
+        if not moe.is_hash and batch_uses_vl_routing(moe.gate, forward_batch):
             from hcu_sglang.multimodal.dsv41.vl_routing import vision_topk
 
             topk_output = vision_topk(
@@ -1245,7 +1233,21 @@ def _transpose_mega_moe_sf_for_utccp(sf: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(sf).copy_(result)
 
 
+def _configure_deepgemm_w8a8_decode_limit() -> None:
+    limit = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+    if not limit.is_set():
+        return
+    try:
+        import deepgemm.mega as _dg_mega
+    except ImportError:
+        _dg_mega = None
+    set_opt = getattr(_dg_mega, "set_megamoe_w8a8_decode_opt_max_tokens", None) if _dg_mega is not None else None
+    if set_opt is not None:
+        set_opt(limit.get())
+
+
 def build_mega_moe_experts_weights(experts) -> None:
+    _configure_deepgemm_w8a8_decode_limit()
     if _use_amd_flydsl_mega_moe():
         from sglang.srt.layers.moe.mega_moe_flydsl import (
             build_mega_moe_experts_weights as build_flydsl_mega_moe_weights,
@@ -1350,6 +1352,8 @@ def _hcu_channelwise_scale(experts, names, rows: int, label: str) -> torch.Tenso
 
 def build_hcu_w8a8_mega_moe_experts_weights(experts) -> None:
     runtime = get_hcu_mega_moe_runtime()
+    if runtime == _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM:
+        _configure_deepgemm_w8a8_decode_limit()
 
     if getattr(experts, "_mega_moe_weights_built", False):
         built_runtime = getattr(experts, "_mega_moe_hcu_runtime", None)

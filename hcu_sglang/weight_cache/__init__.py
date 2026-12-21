@@ -5,13 +5,15 @@ _IN_DRAFT_LOAD = ContextVar("hcu_weight_cache_in_draft_load", default=False)
 
 
 def around_ipc_load(original_fn, loader, *, model_config, device_config):
-    if getattr(model_config.hf_config, "model_type", None) != "deepseek_v41":
+    model_arch = (getattr(model_config.hf_config, "architectures", None) or [""])[0]
+    model_type = getattr(model_config.hf_config, "model_type", None)
+    if model_type not in ("deepseek_v41", "deepseek_v4") and model_arch not in ("DeepseekV41ForCausalLM", "DeepseekV4ForCausalLM"):
         return original_fn(loader, model_config=model_config, device_config=device_config)
     from .client import ChannelwiseIpcLoader
-    from .protocol import _hcu_channelwise_fp8_round_trips_via_ipc
+    from .protocol import _hcu_channelwise_fp8_round_trips_via_ipc, is_hcu_dsv41_w4a8_ipc
 
     method, config = loader._resolve_engine_quant(model_config)
-    if method != "compressed-tensors" or not _hcu_channelwise_fp8_round_trips_via_ipc(config):
+    if not ((method == "compressed-tensors" and _hcu_channelwise_fp8_round_trips_via_ipc(config)) or is_hcu_dsv41_w4a8_ipc(method, config, model_arch)):
         return original_fn(loader, model_config=model_config, device_config=device_config)
     client = ChannelwiseIpcLoader(load_config=loader.load_config, socket_path=loader.socket_path,
                                   weight_cache_mode=loader.weight_cache_mode,

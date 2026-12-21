@@ -13,7 +13,9 @@
         {
           "source": "_unpack_nope_fp8_rope_bf16_parts",
           "owned": "_unpack_nope_fp8_rope_bf16_parts",
-          "ast_sha256": "72f1fe7a192226707950498c769fc2d233691e0618ccbeb8adc16e63e71d7dfc"
+          "ast_sha256": "72f1fe7a192226707950498c769fc2d233691e0618ccbeb8adc16e63e71d7dfc",
+          "owned_ast_sha256": "6a48183ef93d24152d96846cd21f8782eb1cfbc77c825fb77f4469303416775a",
+          "adaptation": "Accept paged BF16 KV alongside packed FP8 for DeepSeek V4.1 decode (3bdbf7a)."
         },
         {
           "source": "_accumulate_cache_tiles",
@@ -28,7 +30,9 @@
         {
           "source": "flash_mla_with_kvcache_entrypoint",
           "owned": "flash_mla_with_kvcache_entrypoint",
-          "ast_sha256": "87534e04b3fdfe135f7ba25de6e01eea490bb7eaf0a7652b31baaf4dc57ca102"
+          "ast_sha256": "87534e04b3fdfe135f7ba25de6e01eea490bb7eaf0a7652b31baaf4dc57ca102",
+          "owned_ast_sha256": "d1ded829ba70b4bd4221ba2808f881e6b6b6cc551d20a590e0469851f55d4918",
+          "adaptation": "Use the tiled reference path for gfx936 BF16 decode with extra KV, which the installed FlashMLA kernel rejects."
         }
       ]
     },
@@ -55,16 +59,15 @@
           "source": "Indexer",
           "owned": "Indexer",
           "ast_sha256": "4a9a9d46e6f434961b531676a4fa72abcd4e435181aba238aee2db9272a2d0ce",
-          "owned_ast_sha256": "d0fbd178b1ffe3f30afe913af7238f4217907391bee1ea88e313fae83136773a",
-          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule() sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Indexer.prepare_merged_k_gate compatibility (PR #307, 55c9f567)."
-
+          "owned_ast_sha256": "1ac956bec19e775dd1c6c67c5d032d987890b08ccba7ae5ec3e2ccfbd8ec0508",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule() sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Indexer.prepare_merged_k_gate compatibility (PR #307, 55c9f567). Disable CUDA-only use_dsa_indexer_fusion when _is_hcu is true so HCU forward paths retain separate wk and weights_proj."
         },
         {
           "source": "Indexer.__init__",
           "owned": "Indexer.__init__",
           "ast_sha256": "644a9a4ee7a41b4ceb2ec2f719d390e65c0860f92571761c5408eb2e8569be3e",
-          "owned_ast_sha256": "f1a299aa4a640ad032fa7f23cfc38494a684f50eebd7cc8fefdf945d066272de",
-          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f). sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
+          "owned_ast_sha256": "816b078a04001ebd46b2d39e80a166f5651a09ecae96a048d0af34625eab1a00",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f). sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Disable CUDA-only use_dsa_indexer_fusion when _is_hcu is true so HCU forward paths retain separate wk and weights_proj."
         },
         {
           "source": "Indexer._use_hcu_bf16_index_cache",
