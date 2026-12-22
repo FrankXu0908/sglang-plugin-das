@@ -11,6 +11,28 @@ from sglang.srt.plugins.hook_registry import HookRegistry
 N = ple.N
 
 
+@pytest.mark.parametrize("threshold", [4, 0])
+@pytest.mark.parametrize("inplace", [True, False])
+def test_ple_etp_scatter_uses_reduced_embeddings(monkeypatch, threshold, inplace):
+    monkeypatch.setattr(ple, "_etp_rs_min_tokens", lambda: threshold)
+    monkeypatch.setattr(ple, "get_parallel", lambda: SimpleNamespace(attn_cp_size=1))
+    monkeypatch.setattr(ple, "get_attention_dp_size", lambda: 2)
+    monkeypatch.setattr(ple, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(ple, "is_dp_gatherv_active", lambda: False)
+
+    partial = torch.tensor([[1., 0.], [0., 0.], [0., 3.]])
+    peer = torch.tensor([[0., 2.], [4., 5.], [6., 0.]])
+    local = torch.empty(2, 2)
+
+    def reduce_shards(x):
+        return x.add_(peer) if inplace else x + peer
+
+    monkeypatch.setattr(ple, "tensor_model_parallel_all_reduce", reduce_shards)
+    monkeypatch.setattr(ple, "dp_scatter", lambda out, x, batch: out.copy_(x[1:]))
+    ple.dp_reduce_scatter_etp(local, partial, SimpleNamespace())
+    torch.testing.assert_close(local, torch.tensor([[4., 5.], [6., 3.]]))
+
+
 def _qwen4_35b_config():
     return SimpleNamespace(
         model_type="qwen4_exp_text", num_hidden_layers=40, hidden_size=2048,

@@ -9,11 +9,21 @@ from http import HTTPStatus
 ENCODER_INTERNAL_ERROR = "Internal encoder error"
 
 
+def _client_media_exceptions():
+    try:
+        from sglang.srt.multimodal.media_io import CLIENT_MEDIA_EXCEPTIONS
+    except ImportError as exc:
+        if exc.name not in ("sglang.srt.multimodal", "sglang.srt.multimodal.media_io"):
+            raise
+        from sglang.srt.utils import CLIENT_MEDIA_EXCEPTIONS
+
+    return CLIENT_MEDIA_EXCEPTIONS
+
+
 def _is_public_error(error):
     from sglang.srt.disaggregation.encoder.server import MMError
-    from sglang.srt.utils import CLIENT_MEDIA_EXCEPTIONS
 
-    return isinstance(error, (MMError, TimeoutError, NotImplementedError) + CLIENT_MEDIA_EXCEPTIONS)
+    return isinstance(error, (MMError, TimeoutError, NotImplementedError) + _client_media_exceptions())
 
 
 def public_error_message(error):
@@ -22,13 +32,12 @@ def public_error_message(error):
 
 def http_status_for(error):
     from sglang.srt.disaggregation.encoder.server import MMError
-    from sglang.srt.utils import CLIENT_MEDIA_EXCEPTIONS
 
     if isinstance(error, MMError):
         return int(error.code)
     if isinstance(error, (TimeoutError,)):
         return int(HTTPStatus.GATEWAY_TIMEOUT)
-    if isinstance(error, CLIENT_MEDIA_EXCEPTIONS + (NotImplementedError,)):
+    if isinstance(error, _client_media_exceptions() + (NotImplementedError,)):
         return int(HTTPStatus.BAD_REQUEST)
     return int(HTTPStatus.INTERNAL_SERVER_ERROR)
 
@@ -36,13 +45,12 @@ def http_status_for(error):
 @functools.lru_cache(maxsize=None)
 def resolve_method(module_name, name):
     from hcu_sglang.disagg import encoder_error_methods as methods
-    from sglang.srt.utils import CLIENT_MEDIA_EXCEPTIONS
 
     module = importlib.import_module(module_name)
     namespace = vars(module).copy()
     namespace.update(
         HTTPStatus=HTTPStatus,
-        CLIENT_MEDIA_EXCEPTIONS=CLIENT_MEDIA_EXCEPTIONS + (NotImplementedError,),
+        CLIENT_MEDIA_EXCEPTIONS=_client_media_exceptions() + (NotImplementedError,),
         ENCODER_INTERNAL_ERROR=ENCODER_INTERNAL_ERROR,
         _http_status_for=http_status_for,
         _public_error_message=public_error_message,

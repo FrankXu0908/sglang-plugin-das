@@ -338,13 +338,7 @@ class _KdaMethods:
                 "(EAGLE tree verify / retrieve_parent_token is unsupported)."
             )
         if self.use_hcu_kda:
-            if not all(
-                backend.is_triton()
-                for backend in (decode_backend, prefill_backend, verify_backend)
-            ):
-                raise ValueError(
-                    "HCU KDA uses the source Triton decode, prefill and verify kernels"
-                )
+            self.hcu_kernel.configure_backends(decode_backend, prefill_backend, verify_backend)
             self.kernel_dispatcher = None
         else:
             self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
@@ -1315,11 +1309,9 @@ class _KdaMethods:
             flat_gate = a.ndim != 4
             if flat_gate:
                 a = a.reshape(1, q.shape[1], -1, layer.head_k_dim)
-            if flat_gate or self._kimi_raw_beta:
-                b = b.reshape(1, q.shape[1], -1).float().sigmoid() * getattr(
-                    layer, "beta_scale", 1.0
-                )
             core_attn_out = self.hcu_kernel.extend(
+                beta_is_raw=flat_gate or self._kimi_raw_beta,
+                forward_batch=forward_batch,
                 q=q,
                 k=k,
                 v=v,

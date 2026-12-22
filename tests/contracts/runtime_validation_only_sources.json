@@ -293,22 +293,22 @@
       "source": "python/sglang/srt/layers/attention/linear/kernels/kda_hcu.py",
       "owned": "hcu_sglang/layers/attention/linear/kda_hcu.py",
       "source_ast_sha256": "a757b03f7623c6c4449073ca597ec85441870ee56cf123325300826e2bd89f1f",
-      "owned_ast_sha256": "361d0341cca3ba151c584367ebd9098772e5c17a83f45756982347a73cc9db61",
+      "owned_ast_sha256": "1c3485d4e9605c30f9865bd42d8eac9f6001a66f3bfcc591069e5ba92f808876",
       "callers": [
         "hcu_sglang/layers/attention/linear/kda_backend.py"
       ],
-      "adaptation": "GLM-5.3 KDA TileLang verify consumes replay rings and pending accepted lengths."
+      "adaptation": "GLM-5.3 KDA TileLang verify consumes replay rings and pending accepted lengths. Allow FlashKDA prefill with raw beta and slot-based state updates on HCU."
     },
     {
       "source": "python/sglang/srt/layers/quantization/slimquant_w4a8_marlin.py",
       "owned": "hcu_sglang/layers/quantization/slimquant_w4a8_marlin.py",
       "source_ast_sha256": "701c5f07613aa0a64030b73ea40e45b092aec8ad9ab8ce2d7465e957e6c892ce",
-      "owned_ast_sha256": "a191ee268573e2100f784876d442f8489792721e88c29262ace6fbdaae3fc0f6",
+      "owned_ast_sha256": "2f6e97ff288e67c7ba6611296a481828ea357dbd813645169974cfa25c2939ae",
       "callers": [
         "hcu_sglang/layers/quantization/slimquant_w4a8.py",
         "hcu_sglang/layers/quantization/registry.py"
       ],
-      "adaptation": "Owned AST moved on from source_head through GLM-5.3 CT W4A8 integration (PR #23, 82b8609); Kimi W4A8 triton MoE SituGLU (ba71325); HY4 compressed-tensors W4A8 checkpoints (PR #39, 9543829); Qwen3.8-Flash-Next W4A8 and INT8 PLE (PR #14, d78af8c); SlimQuant DeepEP HIPC and DSpark runtime paths (PR #44, 6769d89); release-to-main picks #68/#37/#69/#65 (PR #79, 1857497); HYV4 packed W4A8 experts through HCU DeepEP (f821d11); MiniMax-M3.1 wiring (346ea3e); W4A8 prefill activation fusion (8384ef7); us-sync #121 then brought the release-line #112 version of the owned file, row re-pinned at the #125 merge follow-up.; Port #113: extract shared apply_w4a8_marlin_lightop() helper for GLM CT W4A8 TP8 LightOp MoE; Integrated proj/deepseek4.1 #153 HiSparse DSPARK / W4A8 updates while preserving main situ/TP helpers. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Kimi mixed QKVG projection and exclusions (PR #307, 55c9f567). DeepSeek V4.1 W4A8 and CP changes from main through 3bdbf7a, ported to SGLang 1.0.0. Use the native 1.0.0 loader when draft expert location is disabled."
+      "adaptation": "Owned AST moved on from source_head through GLM-5.3 CT W4A8 integration (PR #23, 82b8609); Kimi W4A8 triton MoE SituGLU (ba71325); HY4 compressed-tensors W4A8 checkpoints (PR #39, 9543829); Qwen3.8-Flash-Next W4A8 and INT8 PLE (PR #14, d78af8c); SlimQuant DeepEP HIPC and DSpark runtime paths (PR #44, 6769d89); release-to-main picks #68/#37/#69/#65 (PR #79, 1857497); HYV4 packed W4A8 experts through HCU DeepEP (f821d11); MiniMax-M3.1 wiring (346ea3e); W4A8 prefill activation fusion (8384ef7); us-sync #121 then brought the release-line #112 version of the owned file, row re-pinned at the #125 merge follow-up.; Port #113: extract shared apply_w4a8_marlin_lightop() helper for GLM CT W4A8 TP8 LightOp MoE; Integrated proj/deepseek4.1 #153 HiSparse DSPARK / W4A8 updates while preserving main situ/TP helpers. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Kimi mixed QKVG projection and exclusions (PR #307, 55c9f567). DeepSeek V4.1 W4A8 and CP changes from main through 3bdbf7a, ported to SGLang 1.0.0. Use the native 1.0.0 loader when draft expert location is disabled. Resolve W4A8 TP before packing and pass Kimi SiTU parameters to AITER."
     }
   ]
 }

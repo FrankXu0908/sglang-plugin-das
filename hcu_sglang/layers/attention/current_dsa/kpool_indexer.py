@@ -21,6 +21,33 @@ def uses_int8_index_k_cache(pool):
 
 
 class IndexerKPool(N.IndexerKPool):
+    def _compress_write_extend(
+        self,
+        key,
+        gate_score,
+        positions,
+        forward_batch,
+        layer_id,
+        metadata,
+        return_compressed=False,
+        write_cache=True,
+    ):
+        from hcu_sglang.layers.attention.current_dsa import cp_helpers
+
+        if cp_helpers.uses_legacy_dsa_interleave(forward_batch):
+            key, gate_score = cp_helpers.gather_legacy_dsa_pair(
+                key, gate_score, forward_batch
+            )
+            rows = sum(forward_batch.extend_seq_lens_cpu)
+            key = key[:rows].contiguous()
+            gate_score = gate_score[:rows].contiguous()
+            positions = forward_batch.positions[:rows]
+        return super()._compress_write_extend(
+            key, gate_score, positions, forward_batch, layer_id, metadata,
+            return_compressed=return_compressed,
+            write_cache=write_cache,
+        )
+
     def _get_q_k_bf16(
         self,
         q_lora,

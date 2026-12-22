@@ -40,7 +40,7 @@ def _resolve_hcu_runner(device, compute_mode):
     arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
     if arch not in ("gfx936", "gfx938") or compute_mode != "bf16":
         raise ValueError(
-            f"DCU SubBlock requires gfx936/gfx938 and bf16, got {arch}/{compute_mode}"
+            f"HCU SubBlock requires gfx936/gfx938 and bf16, got {arch}/{compute_mode}"
         )
     return hcu_sparse_attention
 

@@ -5,11 +5,25 @@ import logging
 
 _MATCH_CACHE = ContextVar("hcu_cp_match_cache", default=None)
 _MATCH_FIELDS = (
-    "device_prefix_len", "host_hit_length", "swa_host_hit_length",
-    "mamba_host_hit_length", "swa_branching_seqlen", "mamba_branching_seqlen",
+    "device_prefix_len", "host_hit_length", "mamba_host_hit_length",
+    "swa_branching_seqlen", "mamba_branching_seqlen",
     "cache_protected_len", "full_kv_hit_length",
 )
 logger = logging.getLogger(__name__)
+
+
+def _match_values(cache, result):
+    values = [getattr(result, field) for field in _MATCH_FIELDS]
+    if hasattr(result, "swa_host_hit_length"):
+        values.append(result.swa_host_hit_length)
+    else:
+        window_hits = getattr(result, "window_host_hit_lengths", None) or {}
+        window_slots = cache.window_slots() if hasattr(cache, "window_slots") else ()
+        if window_slots:
+            values.extend(window_hits.get(slot, 0) for slot in window_slots)
+        else:
+            values.append(max(window_hits.values(), default=0))
+    return [-1 if value is None else int(value) for value in values]
 
 
 def around_match_tree(original, cache, params):
@@ -38,8 +52,7 @@ def around_core_match(original, core, params):
 
     while True:
         result = original(core, params)
-        values = [getattr(result, field) for field in _MATCH_FIELDS]
-        values = [-1 if value is None else int(value) for value in values]
+        values = _match_values(cache, result)
         bounds = torch.tensor(
             [item for value in values for item in (value, -value)],
             dtype=torch.int64, device="cpu",

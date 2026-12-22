@@ -70,7 +70,6 @@ from sglang.srt.layers.attention.dsa_backend import (
     make_persistent_multi_ctas_kv_counter_buffer,
     mla_quantize_and_rope_for_fp8,
     mla_quantize_for_fp8_no_rope,
-    pad_dsa_cache_seqlens,
     prepare_trtllm_nope_sparse_metadata,
     print_warning_once,
     q8kv8_topk_length_from_indices,
@@ -112,6 +111,7 @@ from hcu_sglang.layers.attention.current_dsa.dsa_metadata_manager import DSAMeta
 from hcu_sglang.layers.attention.current_dsa.dsa_indexer_metadata import DSAIndexerMetadata
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.hcu_cp_utils import cp_all_gather_rerange_output, cp_split_and_rebuild_position
 from hcu_sglang.layers.attention.current_dsa.concat import concat_mla_absorb_q_general
+from hcu_sglang.dsa_utils import pad_dsa_cache_seqlens
 from hcu_sglang.layers.attention.current_dsa.cp_helpers import can_dsa_prefill_cp_round_robin_split, dsa_cp_round_robin_split_data, dsa_cp_round_robin_split_q_seqs
 try:
     from aiter import get_mla_metadata_info_v1, get_mla_metadata_v1
@@ -433,7 +433,10 @@ class DeepseekSparseAttnBackend(
         self.num_splits = (
             1 if get_exec().deterministic.enable_deterministic_inference else 0
         )
+        from hcu_sglang.glm5_next_policy import is_glm5_next_hcu
+
         hf_config = model_runner.model_config.hf_config
+        self._legacy_cp_uneven_model = is_glm5_next_hcu(hf_config)
         self.use_dsa = is_deepseek_dsa(hf_config)
         assert self.use_dsa, "DSA backend only supports DeepSeek DSA"
         self.dsa_kv_cache_store_fp8 = (
@@ -1232,6 +1235,7 @@ class DeepseekSparseAttnBackend(
                 f"got page_size={self.physical_page_size}, pool_size={self.dsa_index_kpool}."
             )
         kpool_inputs = _KPoolForwardInputs()
+        legacy_kpool_req_indices = None
 
         if forward_mode.is_decode_or_idle():
             extend_seq_lens_cpu = [1] * batch_size
@@ -1337,7 +1341,9 @@ class DeepseekSparseAttnBackend(
                 )
                 kpool_inputs.full_seqlens_expanded = seqlens_expanded
 
-            if can_dsa_prefill_cp_round_robin_split(forward_batch):
+            if can_dsa_prefill_cp_round_robin_split(
+                forward_batch, allow_legacy_uneven=self._legacy_cp_uneven_model
+            ):
                 if is_cp_active(forward_batch):
                     strategy = get_cp_strategy()
                     seqlens_expanded = strategy.shard_local_tokens(seqlens_expanded)
@@ -1351,6 +1357,8 @@ class DeepseekSparseAttnBackend(
                             extend_seq_lens_cpu, extend_seq_lens
                         )
                     )
+                    if use_kpool:
+                        legacy_kpool_req_indices = forward_batch.req_pool_indices[bs_idx]
                 indexer_seq_lens_cpu = indexer_seq_lens_cpu[bs_idx_cpu]
                 indexer_seq_lens = indexer_seq_lens[bs_idx]
                 cache_seqlens_int32 = cache_seqlens_int32[bs_idx]
@@ -1413,8 +1421,8 @@ class DeepseekSparseAttnBackend(
                     extend_seq_lens,
                 )
                 if (
-                    self._hcu_kpool_sparse_prefill
-                    and self.dsa_prefill_impl == "flashmla_sparse"
+                    self.dsa_prefill_impl
+                    in ("flashmla_sparse", "flashmla_sparse_q8", "triton_sparse_mla")
                     and not has_prefix_sharing
                     and bs_idx_cpu
                     and len(bs_idx_cpu) < batch_size
@@ -1441,7 +1449,9 @@ class DeepseekSparseAttnBackend(
             index_kpool=self.dsa_index_kpool,
         )
         dsa_cache_seqlens_int32 = pad_dsa_cache_seqlens(
-            forward_batch, dsa_cache_seqlens_int32
+            forward_batch,
+            dsa_cache_seqlens_int32,
+            allow_legacy_uneven=self._legacy_cp_uneven_model,
         )
         if forward_mode.is_draft_extend_v2() and self._should_align_draft_extend_flashmla():
             dsa_cache_seqlens_int32 = (dsa_cache_seqlens_int32 + 63) // 64 * 64
@@ -1504,12 +1514,33 @@ class DeepseekSparseAttnBackend(
             token_to_batch_idx=token_to_batch_idx,
             topk_v2_plan=self._build_topk_v2_plan(seqlens_expanded),
         )
-        metadata = self._init_kpool_metadata(
-            metadata,
-            forward_batch,
-            topk_transform_method=topk_transform_method,
-            kpool_inputs=kpool_inputs,
-        )
+        if legacy_kpool_req_indices is not None:
+            from sglang.srt.layers.attention.dsa.kpool_plan import (
+                init_kpool_extend_metadata,
+            )
+
+            metadata = init_kpool_extend_metadata(
+                metadata,
+                forward_batch,
+                kpool=self.dsa_index_kpool,
+                physical_page_size=self.physical_page_size,
+                index_page_size=self._kpool_index_page_size(),
+                topk_transform_method=topk_transform_method,
+                full_real_page_table=kpool_inputs.full_real_page_table,
+                full_seqlens_expanded=kpool_inputs.full_seqlens_expanded,
+                local_real_page_table=metadata.real_page_table,
+                local_seqlens_expanded=seqlens_expanded,
+                local_extend_seq_lens_cpu=extend_seq_lens_cpu,
+                local_seq_lens_cpu=indexer_seq_lens_cpu.tolist(),
+                local_req_pool_indices=legacy_kpool_req_indices,
+            )
+        else:
+            metadata = self._init_kpool_metadata(
+                metadata,
+                forward_batch,
+                topk_transform_method=topk_transform_method,
+                kpool_inputs=kpool_inputs,
+            )
         self.forward_metadata = metadata
         if self._physical_kv_compact_model:
             self._physical_kv_compact_eligible = self._ordinary_glm53_cp_prefill(forward_batch)
@@ -1586,7 +1617,9 @@ class DeepseekSparseAttnBackend(
         ke = torch.cat(ke_list, dim=0)
         token_to_batch_idx = torch.cat(token_to_batch_idx, dim=0)
         if bs_idx is not None:
-            assert can_dsa_prefill_cp_round_robin_split(forward_batch)
+            assert can_dsa_prefill_cp_round_robin_split(
+                forward_batch, allow_legacy_uneven=self._legacy_cp_uneven_model
+            )
             split_per_token = (
                 get_cp_strategy().shard_local_tokens
                 if is_cp_active(forward_batch)
@@ -2654,7 +2687,10 @@ class DeepseekSparseAttnBackend(
                             v_head_dim=layer.v_head_dim,
                             layer_id=layer.layer_id,
                         )
-                    if self._q8kv8_kv_cat_fusion:
+                    if (
+                        self._q8kv8_kv_cat_fusion
+                        and metadata.ragged_fresh_kv_rows is None
+                    ):
                         # Fused path: no bf16 concat materialization — k and
                         # k_rope are cast-concatenated straight into the fp8
                         # buffer inside the helper.
@@ -2672,6 +2708,10 @@ class DeepseekSparseAttnBackend(
                             layer_id=layer.layer_id,
                         )
                     kv_cache = _cat([k, k_rope], dim=-1)
+                    if metadata.ragged_fresh_kv_rows is not None:
+                        kv_cache = kv_cache.index_select(
+                            0, metadata.ragged_fresh_kv_rows
+                        )
                     return self._forward_flashmla_sparse_q8kv8(
                         q_nope=q_nope,
                         q_rope=q_rope,

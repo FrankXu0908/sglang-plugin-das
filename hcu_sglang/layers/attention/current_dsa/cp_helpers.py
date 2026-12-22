@@ -3,39 +3,48 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from typing import List, Tuple
+
 import torch
 from sglang.srt.runtime_context import get_parallel
-from hcu_sglang.layers.attention.current_dsa.cp_interleave_compat import dsa_cp_interleave_q_seqs_into
-from hcu_sglang.models.deepseek.current_v4.hcu_backend.compat import is_dsa_prefill_cp_round_robin_split, dsa_cp_round_robin_split_data
-from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import effective_forward_mode
+
+from hcu_sglang.dsa_utils import (
+    can_dsa_prefill_cp_round_robin_split as can_dsa_prefill_cp_round_robin_split,
+)
+from hcu_sglang.dsa_utils import is_dsa_prefill_cp_round_robin_split
+from hcu_sglang.layers.attention.current_dsa.cp_interleave_compat import (
+    dsa_cp_interleave_q_seqs_into,
+)
+from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import (
+    effective_forward_mode,
+)
+from hcu_sglang.models.deepseek.current_v4.hcu_backend.compat import (
+    dsa_cp_round_robin_split_data as dsa_cp_round_robin_split_data,
+)
 
 
-def _can_dsa_cp_v2_split_uneven(forward_batch: "ForwardBatch") -> bool:
-    # Import lazily: CP strategy initialization loads the DSA metadata helper.
-    from sglang.srt.layers.cp.utils import is_cp_v2_active
-
-    return is_cp_v2_active(forward_batch)
-
-def can_dsa_prefill_cp_round_robin_split(forward_batch: "ForwardBatch"):
-    if not effective_forward_mode(forward_batch).is_context_parallel_extend():
-        return False
-    cp_size = get_parallel().attn_cp_size
-    seq_len = sum(forward_batch.extend_seq_lens_cpu)
-    return (
-        is_dsa_prefill_cp_round_robin_split()
-        and seq_len > 0
-        and seq_len >= cp_size
-        # CP-v2 interleave shards uneven batches and the DSA indexer metadata
-        # must follow that same layout. The divisibility guard only protects
-        # the legacy model-level split, which requires equal rank lengths.
-        and (seq_len % cp_size == 0 or _can_dsa_cp_v2_split_uneven(forward_batch))
-        and cp_size > 1
+def uses_legacy_dsa_interleave(forward_batch) -> bool:
+    from hcu_sglang.models.deepseek.current_v4.hcu_backend.hcu_cp_utils import (
+        ContextParallelMetadata,
     )
+
+    return (
+        isinstance(forward_batch.attn_cp_metadata, ContextParallelMetadata)
+        and effective_forward_mode(forward_batch).is_context_parallel_extend()
+        and is_dsa_prefill_cp_round_robin_split()
+    )
+
+
+def gather_legacy_dsa_pair(first, second, forward_batch):
+    from hcu_sglang.models.deepseek.current_v4.hcu_backend.hcu_cp_utils import (
+        cp_all_gather_rerange_output,
+    )
+
+    packed = cp_all_gather_rerange_output(
+        torch.cat((first, second), dim=-1), get_parallel().attn_cp_size, forward_batch, None
+    )
+    return packed.split((first.shape[-1], second.shape[-1]), dim=-1)
+
 
 def dsa_cp_round_robin_split_q_seqs_cpu(extend_seqs):
     cp_size = get_parallel().attn_cp_size

@@ -132,6 +132,29 @@ def _group_is_int8_channel(group: dict) -> bool:
     )
 
 
+def _qwen_27b_format(text, quant, compression, args):
+    if (text.get("hidden_size"), text.get("num_hidden_layers"),
+            text.get("intermediate_size")) != (5120, 64, 17408):
+        return None
+    if not quant and not compression:
+        return "bf16" if not args.get("quantization") else None
+    if quant and compression and quant != compression:
+        return None
+    spec = quant or compression
+    if not isinstance(spec, dict) or spec.get("quant_method") != "compressed-tensors":
+        return None
+    if args.get("quantization") not in (None, "compressed-tensors"):
+        return None
+    groups = spec.get("config_groups")
+    if not isinstance(groups, dict) or not groups or not all(isinstance(g, dict) for g in groups.values()):
+        return None
+    if all(_group_is_fp8_channel(g) for g in groups.values()):
+        return "channel_fp8"
+    if all(_group_is_int8_channel(g) for g in groups.values()):
+        return "channel_int8"
+    return None
+
+
 def describe_checkpoint(config: dict, args: dict | None = None) -> dict:
     """Reduce a checkpoint config.json to the facts recipes match on."""
     args = args or {}
@@ -162,6 +185,7 @@ def describe_checkpoint(config: dict, args: dict | None = None) -> dict:
         "model_type": config.get("model_type"),
         "text_model_type": text.get("model_type"),
         "source_model_type": text.get("source_model_type"),
+        "qwen_27b_format": _qwen_27b_format(text, quant, compression, args),
         "is_35b": text.get("hidden_size") == 2048 and text.get("num_experts") == 256,
         "dtype": _norm_dtype(dtype),
         "family": family,
@@ -272,7 +296,17 @@ def resolve(recipe: dict, args: dict, inherited: dict | None = None,
     configured = dict(configured or {})
 
     if recipe.get("name") == "qwen4-35b-a3b-bf16":
-        args = {**args, "qwen4_35b_pinned_ple": _qwen4_35b_pinned_ple(args, {**configured, **explicit})}
+        overrides = {**configured, **explicit}
+        pinned = _qwen4_35b_pinned_ple(args, overrides)
+        args = {
+            **args,
+            "qwen4_35b_pinned_ple": pinned,
+            "qwen4_35b_pinned_allocator": (
+                pinned and str(overrides.get("HSA_USERPTR_FOR_PAGED_MEM", "0")) == "0"
+                and "PYTORCH_CUDA_ALLOC_CONF" not in overrides
+                and "PYTORCH_HIP_ALLOC_CONF" not in overrides
+            ),
+        }
 
     auto: dict[str, str] = {}
     for key, spec in (recipe.get("auto") or {}).items():

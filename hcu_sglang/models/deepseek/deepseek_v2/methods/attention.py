@@ -774,13 +774,24 @@ def forward_absorb_prepare(
         )
 
     if not kv_fusion:
-        k_nope, k_pe = N1.prepare_kv_for_attention(
-            self,
-            forward_batch,
-            k_nope,
-            k_pe,
-            defer_materialization=fuse_rope_for_trtllm_mla,
-        )
+        from hcu_sglang.layers.attention.current_dsa import cp_helpers
+
+        if (
+            self.use_dsa
+            and not fuse_rope_for_trtllm_mla
+            and cp_helpers.uses_legacy_dsa_interleave(forward_batch)
+        ):
+            k_nope, k_pe = cp_helpers.gather_legacy_dsa_pair(
+                k_nope, k_pe, forward_batch
+            )
+        else:
+            k_nope, k_pe = N1.prepare_kv_for_attention(
+                self,
+                forward_batch,
+                k_nope,
+                k_pe,
+                defer_materialization=fuse_rope_for_trtllm_mla,
+            )
 
     # all_gather q_pe, q_nope_out,take tp8 as an example， q_pe [B, H, ROPE_DIM], q_nope_out [B, H, NOPE_DIM] gathered to [B, H * dcp_world_size, ROPE_DIM] [B, H * dcp_world_size, NOPE_DIM] for decode batch, and all gather k_pe, k_nope for extend batch.
     if self.dcp_size > 1:

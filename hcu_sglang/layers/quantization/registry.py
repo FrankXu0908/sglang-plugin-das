@@ -97,6 +97,8 @@ class LazySlimQuantCompressedTensorsMarlinConfig(metaclass=_LazyCompressedConfig
     @classmethod
     def override_quantization_method(cls, hf_quant_cfg, user_quant):
         if hf_quant_cfg.get("quant_method") == "compressed-tensors" and user_quant == "slimquant_marlin":
+            if hf_quant_cfg.get("format") == "float-quantized":
+                return "compressed-tensors"
             return "slimquant_marlin"
         return None
 

@@ -401,6 +401,19 @@ def _resolve_w4a8_tpmoe_backend(
 ) -> str:
     backend = normalize_w4a8_tpmoe_backend(requested_backend, env_name=env_name)
     if backend == W4A8_TPMOE_BACKEND_AUTO:
+        # Select the native plugin W4A8 path before packing TP weights. With
+        # LightOp Marlin disabled, the legacy method would pass use_int4_w4a8
+        # to upstream TritonMoeQuantInfo, which has no such field in SGLang 1.0.
+        if (
+            _use_int4_w4a8
+            and not _use_lightop_w4a8_marlin_moe
+            and get_moe_a2a_backend().is_none()
+        ):
+            if _use_aiter_moe:
+                _ensure_aiter_w4a8_marlin_available()
+                return W4A8_TPMOE_BACKEND_AITER
+            _ensure_lightop_w4a8_triton_available()
+            return W4A8_TPMOE_BACKEND_TRITON
         if _try_ensure_backend_available(_ensure_lightop_w4a8_marlin_available):
             return W4A8_TPMOE_BACKEND_LIGHTOP
         if _try_ensure_backend_available(_ensure_aiter_w4a8_marlin_available):
@@ -2300,6 +2313,14 @@ class SlimQuantW4A8Int8AiterMoEMethod:
             assert x.size(0) == e, f"{x.size(0)} == {e}"
             m = x.size(1)
 
+        # K3 SiTU needs the same activation at kernel selection and execution.
+        activation = self.moe_runner_config.activation
+        epilogue = {}
+        if activation == "situ":
+            epilogue = dict(
+                gemm1_alpha=self.moe_runner_config.gemm1_alpha,
+                gemm1_limit=self.moe_runner_config.gemm1_clamp_limit,
+            )
         status, moe_config = _lookup_aiter_w4a8_config(
             **_aiter_w4a8_config_kwargs(
                 M=m,
@@ -2311,6 +2332,7 @@ class SlimQuantW4A8Int8AiterMoEMethod:
                 block_size=None,
                 dtype=x.dtype,
                 quant_type=MoeQuantType.W4A8,
+                activation=activation,
             )
         )
         if not status:
@@ -2343,7 +2365,8 @@ class SlimQuantW4A8Int8AiterMoEMethod:
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             moe_config=moe_config,
-            activation="silu",
+            activation=activation,
+            **epilogue,
             w1_scale=layer.w13_weight_scale,
             w2_scale=layer.w2_weight_scale,
             global_num_experts=global_num_experts,

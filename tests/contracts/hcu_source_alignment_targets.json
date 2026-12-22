@@ -230,6 +230,8 @@
     "sglang.srt.disaggregation.encoder.receiver.EmbeddingPool._try_alloc_locked",
     "sglang.srt.disaggregation.encoder.receiver.EmbeddingPool.alloc",
     "sglang.srt.disaggregation.encoder.receiver.EmbeddingPool.release",
+    "sglang.srt.disaggregation.encoder.receiver.MMReceiverBase.__init__",
+    "sglang.srt.disaggregation.encoder.receiver.MMReceiverBase._process_waiting_requests",
     "sglang.srt.disaggregation.encoder.receiver.WaitingMMRequestBase._bind_pool_slot_to_mm_inputs",
     "sglang.srt.disaggregation.encoder.receiver.WaitingMMRequestBase._fail_and_release",
     "sglang.srt.disaggregation.encoder.runtime._dp_worker_handle_request",

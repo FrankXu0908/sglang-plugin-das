@@ -22,6 +22,16 @@ logger = logging.getLogger(__name__)
 
 
 class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
+    @classmethod
+    def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
+        from hcu_sglang.models.deepseek.deepseek_v2.constants import _is_hcu
+
+        if _is_hcu:
+            return Glm5NextForCausalLM.shared_experts_fusion_disable_reason(
+                hf_config, quant_config
+            )
+        return super().shared_experts_fusion_disable_reason(hf_config, quant_config)
+
     def prepare_cp_inputs(self, forward_batch, **kwargs):
         # The worker has rotated the target's multimodal embeddings per request.
         # Fill each appended token while indices still address full sequences,

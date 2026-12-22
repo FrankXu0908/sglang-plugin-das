@@ -12,7 +12,50 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  triage:
+    name: Triage (draft / behind base)
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.decide.outputs.skip }}
+    steps:
+      # pull_request events default to the test-merge ref; pin the PR head for
+      # the ancestry check. Draft PRs need no checkout at all.
+      - uses: actions/checkout@v4
+        if: github.event.pull_request.draft != true
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - id: decide
+        run: |
+          # Label-driven runs are explicit requests: never gate them.
+          if [ "${{ github.event.action }}" = "labeled" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Drafts wait for "Ready for review".
+          if [ "${{ github.event.pull_request.draft }}" = "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Runs outside a pull request (push to main, manual dispatch) always run.
+          if [ -z "${{ github.event.pull_request.number }}" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A head that does not contain the base tip (conflicted or behind)
+          # cannot be merged yet; run when the update/resolve push lands.
+          BASE="${{ github.event.pull_request.base.ref }}"
+          git fetch -q origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+          if git merge-base --is-ancestor \
+              "origin/$BASE" "${{ github.event.pull_request.head.sha }}"; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
   gate:
+    needs: triage
+    if: needs.triage.outputs.skip != 'true'
     name: Checks
     uses: HYGON-AI/quality-gate/.github/workflows/pr-quality-gate.yml@stable
     permissions:

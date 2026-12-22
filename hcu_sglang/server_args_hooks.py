@@ -176,19 +176,34 @@ def handle_a2a_moe(result: Any, server_args: Any) -> Any:
     from sglang.srt.arg_groups.model_override_base import model_config_of
     from sglang.srt.environ import envs
     from sglang.srt.model_executor.cuda_graph_config import Backend
-    from hcu_sglang.serve_defaults import is_glm53_channel_w4a8
+
+    from hcu_sglang.serve_defaults import glm53_deepep_runner_family
 
     view = _resolving_view(server_args)
     a2a = view.moe_a2a_backend
     runner = view.moe_runner_backend
-    if (
-        getattr(a2a, "value", a2a) == "deepep"
-        and getattr(runner, "value", runner) == "auto"
-        and is_glm53_channel_w4a8(model_config_of(view).hf_config, view.model_path)
+    runner = getattr(runner, "value", runner)
+    draft = getattr(view, "speculative_moe_runner_backend", None)
+    draft_auto = getattr(draft, "value", draft) == "auto"
+    if getattr(a2a, "value", a2a) == "deepep" and (
+        runner == "auto" or (runner == "deep_gemm" and draft_auto)
     ):
-        _declare_values(
-            server_args, "hcu_sglang:glm53_w4a8_deepep", moe_runner_backend="deep_gemm"
+        family = glm53_deepep_runner_family(
+            model_config_of(view).hf_config, view.model_path, getattr(view, "quantization", None)
         )
+        if family == "glm53-w4a8" and runner == "auto":
+            _declare_values(
+                server_args, "hcu_sglang:glm53_w4a8_deepep", moe_runner_backend="deep_gemm"
+            )
+        elif family in ("glm53-flash-w4a8", "glm53-flash-int8") and os.getenv(
+            "SGLANG_USE_DEEPGEMM_MOE", "1"
+        ).lower() in ("1", "true"):
+            values = {"moe_runner_backend": "deep_gemm"} if runner == "auto" else {}
+            draft_a2a = getattr(view, "speculative_moe_a2a_backend", None)
+            if draft_auto and getattr(draft_a2a, "value", draft_a2a) in (None, "deepep"):
+                values["speculative_moe_runner_backend"] = "deep_gemm"
+            if values:
+                _declare_values(server_args, "hcu_sglang:glm53_flash_deepep", **values)
 
     if (
         view.moe_a2a_backend == "megamoe"

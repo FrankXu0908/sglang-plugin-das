@@ -499,7 +499,7 @@ class Glm53RuntimeTests(unittest.TestCase):
                 "SlimQuant",
                 reason(object, config, NS(get_name=Mock(return_value=name))),
             )
-        self.assertIsNone(reason(object, config, NS(get_name=lambda: "fp8")))
+        self.assertIn("HCU", reason(object, config, NS(get_name=lambda: "fp8")))
 
     def test_nextn_normalizes_language_prefixes(self):
         load = load_function(

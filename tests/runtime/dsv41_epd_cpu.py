@@ -95,6 +95,10 @@ schedule.RETAINED_CUDA_IPC_FEATURE_PROXY_KEY = "retained_proxy"
 schedule.flatten_nested_list = lambda values: [x for part in values for x in (part if isinstance(part, list) else [part])]
 selected(schedule, OFFICIAL / "managers/schedule_batch.py", ["Modality", "MultimodalInputFormat", "_compute_pad_value", "MultimodalDataItem", "MultimodalProcessorOutput", "MultimodalInputs"])
 Modality, Item, Inputs = schedule.Modality, schedule.MultimodalDataItem, schedule.MultimodalInputs
+req_types = module("sglang.srt.managers.req_types")
+req_types.MultimodalDataItem = Item
+req_types.MultimodalProcessorOutput = schedule.MultimodalProcessorOutput
+module("sglang.srt.multimodal.modality").Modality = Modality
 mm = native("managers/mm_utils.py", ["_scatter_mm_embedding", "embed_mm_inputs", "_embed_mm_inputs_with_split"])
 mm.Modality = Modality
 mm.flatten_nested_list = schedule.flatten_nested_list

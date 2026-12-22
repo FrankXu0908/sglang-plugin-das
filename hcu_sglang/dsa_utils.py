@@ -72,21 +72,35 @@ def _can_dsa_cp_v2_split_uneven(forward_batch: "ForwardBatch") -> bool:
     return is_cp_v2_active(forward_batch)
 
 
-def can_dsa_prefill_cp_round_robin_split(forward_batch: "ForwardBatch"):
+def can_dsa_prefill_cp_round_robin_split(
+    forward_batch: "ForwardBatch", *, allow_legacy_uneven: bool = False
+):
+    from sglang.srt.layers.cp.utils import enable_cp_v2, is_cp_active
+
     if not effective_forward_mode(forward_batch).is_context_parallel_extend():
         return False
-    cp_size = U.get_parallel().attn_cp_size
+    parallel = U.get_parallel()
+    cp_size = parallel.attn_cp_size
+    if cp_size <= 1:
+        return False
+    if is_hcu() and getattr(parallel, "cp_strategy", None) == "interleave":
+        from sglang.srt.configs.model_config import is_glm_moe_dsa
+
+        if is_glm_moe_dsa(U.process_model_config().hf_config):
+            return is_cp_active(forward_batch)
+    if not is_dsa_prefill_cp_round_robin_split():
+        return False
     seq_len = sum(forward_batch.extend_seq_lens_cpu)
-    return (
-        is_dsa_prefill_cp_round_robin_split()
-        and seq_len > 0
-        and seq_len >= cp_size
-        # CP-v2 interleave shards uneven batches and the DSA indexer metadata
-        # must follow that same layout. The divisibility guard only protects
-        # the legacy model-level split, which requires equal rank lengths.
-        and (seq_len % cp_size == 0 or _can_dsa_cp_v2_split_uneven(forward_batch))
-        and cp_size > 1
-    )
+    if seq_len < cp_size:
+        return False
+    cp_v2 = enable_cp_v2()
+    if cp_v2 and _can_dsa_cp_v2_split_uneven(forward_batch):
+        return True
+    if forward_batch.spec_info is not None and forward_batch.spec_info.is_draft_input():
+        return False
+    if not allow_legacy_uneven:
+        return not cp_v2 and seq_len % cp_size == 0
+    return len(forward_batch.input_ids) % cp_size == 0
 
 
 def dsa_cp_round_robin_split_data(input_: Union[U.torch.Tensor, List]):
@@ -109,7 +123,7 @@ def dsa_cp_round_robin_split_data(input_: Union[U.torch.Tensor, List]):
     return shard
 
 
-def cal_padded_tokens(forward_batch: "ForwardBatch"):
+def cal_padded_tokens(forward_batch: "ForwardBatch", *, allow_legacy_uneven: bool = False):
     # Consistent with the padding calculation logic in ForwardBatch.prepare_mlp_sync_batch,
     # calculate the actual token length after padding when attn_tp_size > 1 or in the MAX_LEN padding mode.
     from sglang.srt.layers.cp.padding import get_cp_padding_align_size
@@ -121,9 +135,14 @@ def cal_padded_tokens(forward_batch: "ForwardBatch"):
             U.get_parallel().attn_cp_rank
         ]
 
+    attn_cp_size = U.get_parallel().attn_cp_size
+    if can_dsa_prefill_cp_round_robin_split(
+        forward_batch, allow_legacy_uneven=allow_legacy_uneven
+    ):
+        return len(forward_batch.input_ids) // attn_cp_size
+
     global_num_tokens = forward_batch.global_num_tokens_cpu.copy()
     sync_group_size = len(global_num_tokens)
-    attn_cp_size = U.get_parallel().attn_cp_size
     if not enable_cp_v2():
         cp_align_size = get_cp_padding_align_size()
         for i in range(sync_group_size):
@@ -138,20 +157,20 @@ def cal_padded_tokens(forward_batch: "ForwardBatch"):
         tokens = max(global_num_tokens)
     else:
         tokens = global_num_tokens[U.dp_slot_in(global_num_tokens)]
-    if can_dsa_prefill_cp_round_robin_split(forward_batch):
-        tokens = U.ceil_div(tokens, attn_cp_size)
     return tokens
 
 
-def pad_dsa_cache_seqlens(forward_batch: "ForwardBatch", dsa_cache_seqlens):
+def pad_dsa_cache_seqlens(
+    forward_batch: "ForwardBatch", dsa_cache_seqlens, *, allow_legacy_uneven: bool = False
+):
     attn_cp_size = U.get_parallel().attn_cp_size
     needs_cp_pad = attn_cp_size > 1 and can_dsa_prefill_cp_round_robin_split(
-        forward_batch
+        forward_batch, allow_legacy_uneven=allow_legacy_uneven
     )
     needs_dp_pad = forward_batch.global_num_tokens_cpu is not None
     if not needs_cp_pad and not needs_dp_pad:
         return dsa_cache_seqlens
-    tokens = cal_padded_tokens(forward_batch)
+    tokens = cal_padded_tokens(forward_batch, allow_legacy_uneven=allow_legacy_uneven)
     pad_len = tokens - dsa_cache_seqlens.shape[0]
     if pad_len > 0:
         dsa_cache_seqlens = U.torch.cat(

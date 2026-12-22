@@ -1461,6 +1461,8 @@ class ModelNextForCausalLM(nn.Module):
             and quant_config.get_name() in ("slimquant_w4a8", "slimquant_w4a8_marlin")
         ):
             return "SlimQuant W4A8 requires separate W8A8 shared experts."
+        if _is_hcu:
+            return "GLM on HCU requires separate shared experts."
         if not _is_cuda:
             return "GLM shared experts fusion requires CUDA devices."
         if _device_sm is not None and _device_sm < 80:
@@ -1471,12 +1473,15 @@ class ModelNextForCausalLM(nn.Module):
             return "GLM shared experts fusion does not support DeepEP."
         return None
 
-    def determine_num_fused_shared_experts(self):
-        from sglang.srt.layers.moe.utils import is_shared_experts_fusion_disabled
+    @classmethod
+    def num_fusable_shared_experts(cls, hf_config) -> int:
+        config = getattr(hf_config, "text_config", hf_config)
+        return config.n_shared_experts or 0
 
-        self.num_fused_shared_experts = (
-            0 if is_shared_experts_fusion_disabled() else self.config.n_shared_experts
-        )
+    def determine_num_fused_shared_experts(self):
+        from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
+
+        self.num_fused_shared_experts = get_num_fused_shared_experts()
         if self.num_fused_shared_experts:
             assert self.num_fused_shared_experts == 1
 

@@ -4,6 +4,7 @@
 import copy
 from types import MethodType
 
+from hcu_sglang.models import hyv4_fp8
 from hcu_sglang.models.hyv4_mtp_metadata import (
     normalize_hyv4_mtp_weight_name,
     validate_hyv4_mtp_metadata,
@@ -108,7 +109,7 @@ def around_nextn_load_weights(original, model, weights):
         is_hcu()
         and getattr(quant, "checkpoint_format", None) == "hy4_compressed_tensors_w4a8"
     ):
-        return original(model, weights)
+        return hyv4_fp8.load_weights(original, model, weights)
     from sglang.srt.models.hunyuan_v4 import permute_hyv4_indexer_weight
     from hcu_sglang.models.hunyuan_v4 import adapt_hyv4_packed_weight
 

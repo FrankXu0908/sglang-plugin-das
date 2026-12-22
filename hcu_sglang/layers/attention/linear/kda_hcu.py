@@ -22,6 +22,19 @@ else:
 class HcuKDAKernel(LinearAttnKernelBase):
     """Triton-based kernel for KDA (Kimi Delta Attention) linear attention."""
 
+    flash_prefill = None
+
+    def configure_backends(self, decode, prefill, verify):
+        if not decode.is_triton() or not verify.is_triton():
+            raise ValueError("HCU KDA requires Triton decode and verify")
+        if prefill.is_triton():
+            return
+        if not prefill.is_flashkda():
+            raise ValueError("HCU KDA prefill requires Triton or FlashKDA")
+        from sglang.srt.layers.attention.linear.kernels.kda_flashkda import FlashKDAKernel
+
+        self.flash_prefill = FlashKDAKernel()
+
     def decode(
         self,
         q: torch.Tensor,
@@ -73,6 +86,35 @@ class HcuKDAKernel(LinearAttnKernelBase):
         return_intermediate_state: bool = False,
         **kwargs,
     ) -> torch.Tensor:
+        if kwargs.get("beta_is_raw", False):
+            beta = beta.reshape(1, q.shape[1], -1)
+            scale = kwargs.get("beta_scale", 1.0)
+            batch = kwargs.get("forward_batch")
+            if (
+                self.flash_prefill is not None
+                and not return_intermediate_state
+                and scale == 1.0
+                and batch.forward_mode.is_extend_without_speculative()
+                and q.dtype == torch.bfloat16
+                and q.shape == k.shape == v.shape == g.shape
+                and q.shape[-1] == 128
+                and not torch.cuda.is_current_stream_capturing()
+                and not self.flash_prefill._should_fall_back(
+                    lower_bound, False, query_start_loc, batch.extend_seq_lens_cpu
+                )
+            ):
+                out = self.flash_prefill._flashkda_extend(
+                    q, k, v, g.to(q.dtype), beta, ssm_states=ssm_states,
+                    cache_indices=cache_indices, query_start_loc=query_start_loc,
+                    A_log=A_log, dt_bias=dt_bias, lower_bound=lower_bound, beta_is_raw=True,
+                )
+                if not getattr(self, "_logged_flash", False):
+                    import logging
+
+                    logging.getLogger(__name__).info("HCU FlashKDA prefill q=%s", tuple(q.shape))
+                    self._logged_flash = True
+                return out
+            beta = beta.float().sigmoid() * scale
         return chunk_kda(
             q=q,
             k=k,

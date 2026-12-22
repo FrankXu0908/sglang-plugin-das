@@ -10,6 +10,9 @@ match:
   quantization: null
 
 auto:
+  PYTORCH_ALLOC_CONF:
+    when: {qwen4_35b_pinned_allocator: true}
+    value: "pinned_max_round_threshold_mb:1024"
   HSA_USERPTR_FOR_PAGED_MEM:
     when: {ple_offload_embedding: true, ple_offload_backend: pinned, qwen4_35b_pinned_ple: true}
     value: "0"

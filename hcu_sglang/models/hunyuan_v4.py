@@ -10,6 +10,7 @@ import torch
 
 from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+from hcu_sglang.models import hyv4_fp8
 from hcu_sglang.models.hyv4_prefill_cp import prepare_cp_inputs
 from hcu_sglang.utils.detection import is_hcu
 
@@ -32,6 +33,10 @@ def register_hooks() -> None:
 
     hyv4_nextn.register_hooks()
     for target, hook in (
+        (
+            "sglang.srt.models.deepseek_common.deepseek_weight_loader._load_fused_expert_tensor",
+            hyv4_fp8.around_fused_expert_tensor,
+        ),
         (_INIT_TARGET, replacement_init),
         (_LOAD_WEIGHTS_TARGET, replacement_load_weights),
         (f"{_MODULE}.HYV4DecoderLayer.__init__", around_decoder_init),
@@ -97,7 +102,7 @@ def around_mlp_init(original_fn, self, *args, **kwargs):
 def replacement_load_weights(original_fn, self, weights):
     quant_config = getattr(self, "quant_config", None)
     if getattr(quant_config, "checkpoint_format", None) != _HY4_CT_W4A8_FORMAT:
-        return original_fn(self, weights)
+        return hyv4_fp8.load_weights(original_fn, self, weights)
     if quant_config.uses_hyv4_deepep():
         return original_fn(self, weights)
 

@@ -6,8 +6,8 @@ from __future__ import annotations
 import json
 import logging
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
 from hcu_sglang import recipes
 
@@ -82,6 +82,21 @@ def _glm53_quantization(config):
             or config.get("compression_config") or text.get("compression_config") or {})
 
 
+def _glm53_int8_groups_compatible(groups):
+    if groups is None:
+        return True
+    if not isinstance(groups, dict):
+        return False
+    for group in groups.values():
+        if not isinstance(group, dict):
+            return False
+        for key in ("weights", "input_activations"):
+            spec = group.get(key, {})
+            if not isinstance(spec, dict) or spec.get("type", "int") != "int" or spec.get("num_bits", 8) != 8:
+                return False
+    return True
+
+
 def _glm53_family(config, args):
     if not isinstance(config, dict):
         return None
@@ -99,17 +114,21 @@ def _glm53_family(config, args):
     quant = _glm53_quantization(config)
     if not isinstance(quant, dict):
         return None
-    method = quant.get("quant_method") or _option(args, "--quantization")
+    cli_method = _option(args, "--quantization")
+    method = quant.get("quant_method") or cli_method
+    compressed = method in ("compressed-tensors", "compressed_tensors")
+    groups = quant.get("config_groups")
     if flash and not method and "--encoder-only" in args:
         return "glm53-flash-encoder"
     if flash and method in ("slimquant_w4a8", "slimquant_w4a8_marlin"):
         return "glm53-flash-w4a8"
-    if flash and method == "w8a8_int8":
+    if (
+        flash
+        and (method == "w8a8_int8" or (compressed and cli_method == "w8a8_int8"))
+        and _glm53_int8_groups_compatible(groups)
+    ):
         return "glm53-flash-int8"
-    if method not in ("compressed-tensors", "compressed_tensors"):
-        return None
-    groups = quant.get("config_groups")
-    if not isinstance(groups, dict) or not groups:
+    if not compressed or not isinstance(groups, dict) or not groups:
         return None
     formats = set()
     for group in groups.values():
@@ -134,27 +153,38 @@ def _glm53_family(config, args):
     return None
 
 
-def is_glm53_channel_w4a8(hf_config, model_path):
+def glm53_deepep_runner_family(hf_config, model_path, quantization):
     config = hf_config
     if hasattr(config, "to_dict"):
         config = config.to_dict()
     elif config is not None and not isinstance(config, dict):
         config = vars(config)
     if not config or not _glm53_quantization(config):
-        config = _read_model_config(model_path)
-    if _glm53_family(config, ()) != "glm53-w4a8":
-        return False
+        config = _read_model_config(model_path) or config
+    args = ("--quantization", quantization) if quantization else ()
+    family = _glm53_family(config, args)
+    if family == "glm53-flash-int8" and quantization == "w8a8_int8":
+        return family
+    if family in ("glm53-flash-w4a8", "glm53-flash-int8"):
+        method = _glm53_quantization(config).get("quant_method") or quantization
+        if method in ("slimquant_w4a8", "w8a8_int8") and quantization in (None, method):
+            return family
+        return None
+    if family != "glm53-w4a8":
+        return None
     architectures = config.get("architectures")
     if architectures and architectures[0] != "GlmMoeDsaForCausalLM":
-        return False
+        return None
     quant = _glm53_quantization(config)
-    return quant.get("format", "pack-quantized") == "pack-quantized" and all(
+    if quant.get("format", "pack-quantized") == "pack-quantized" and all(
         group["weights"].get("symmetric", True)
         and group["weights"].get("actorder") is None
         and group["input_activations"].get("symmetric", True)
         for group in quant["config_groups"].values()
         if group["weights"]["num_bits"] == 4
-    )
+    ):
+        return family
+    return None
 
 
 def _glm53_defaults(family, args):

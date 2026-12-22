@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 import sys
 import os
 import unittest
@@ -39,6 +39,18 @@ class Result(NamedTuple):
     cache_protected_len: object = None
     full_kv_hit_length: int = 0
     cache_actions: object = ()
+
+
+class WindowResult(NamedTuple):
+    device_prefix_len: int
+    host_hit_length: int = 0
+    mamba_host_hit_length: int = 0
+    swa_branching_seqlen: object = None
+    mamba_branching_seqlen: object = None
+    cache_protected_len: object = None
+    full_kv_hit_length: int = 0
+    cache_actions: object = ()
+    window_host_hit_lengths: object = MappingProxyType({})
 
 
 class CpuTensor:
@@ -119,6 +131,68 @@ class PrefixConsensusTests(unittest.TestCase):
             self.assertEqual(consensus.around_match_tree(original, cache, Params(Key(32), cow)),
                              "unmodified")
             original.assert_called_once()
+
+    def test_v100_match_result_without_swa_host_hit_length_empty_windows(self):
+        core = SimpleNamespace()
+        seen_bounds = []
+
+        def reduce(tensor, op):
+            self.assertEqual(op, "min")
+            seen_bounds.append(list(tensor.values))
+
+        cache = SimpleNamespace(tree_core=core, attn_cp_group=object(), supports_mamba=lambda: True,
+                                window_slots=lambda: (), _all_reduce_attn_groups=reduce)
+        original = Mock(return_value=WindowResult(32, full_kv_hit_length=32))
+        with patch.dict(sys.modules, self.modules()):
+            result = consensus.around_match_tree(
+                lambda c, p: consensus.around_core_match(original, core, p), cache, Params(Key(32)))
+        self.assertEqual(result.device_prefix_len, 32)
+        self.assertEqual(len(seen_bounds), 1)
+        self.assertEqual(len(seen_bounds[0]), 16)
+        original.assert_called_once()
+
+    def test_v100_window_host_hit_lengths_divergence_triggers_retry(self):
+        core = SimpleNamespace(is_eagle=False)
+        events = []
+        seen_lengths = []
+
+        def reduce(tensor, op):
+            self.assertEqual(op, "min")
+            seen_lengths.append(len(tensor.values))
+            if len(seen_lengths) == 1:
+                self.assertEqual(tensor.values[14:18], [0, 0, 64, -64])
+                tensor.values[16] = 0
+
+        cache = SimpleNamespace(
+            tree_core=core,
+            attn_cp_group=object(),
+            supports_mamba=lambda: True,
+            window_slots=lambda: ("swa_short", "swa_long"),
+            _all_reduce_attn_groups=reduce,
+            _apply_cache_actions=lambda actions: events.append(("actions", actions)),
+        )
+
+        def core_match(actual_core, params):
+            length = len(params.key)
+            events.append(("lookup", length))
+            if length == 32:
+                return WindowResult(
+                    16,
+                    full_kv_hit_length=16,
+                    cache_actions=("split",),
+                    window_host_hit_lengths={"swa_long": 64},
+                )
+            return WindowResult(16, full_kv_hit_length=16, cache_actions=("final",), window_host_hit_lengths={})
+
+        with patch.dict(sys.modules, self.modules()):
+            result = consensus.around_match_tree(
+                lambda c, p: consensus.around_core_match(core_match, core, p),
+                cache,
+                Params(Key(32)),
+            )
+        self.assertEqual(result.device_prefix_len, 16)
+        self.assertEqual(seen_lengths, [18, 18])
+        self.assertEqual(events, [("lookup", 32), ("actions", ("split",)), ("lookup", 16)])
 
     @unittest.skipUnless(
         os.environ.get("HCU_PLUGIN_RUN_GPU_TESTS") == "1"

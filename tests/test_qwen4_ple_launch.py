@@ -11,6 +11,8 @@ import pytest
 from hcu_sglang import recipes
 from hcu_sglang.serve_defaults import apply_qwen4_serve_defaults
 
+ALLOC = "PYTORCH_ALLOC_CONF"
+THRESHOLD = "pinned_max_round_threshold_mb:1024"
 HSA = "HSA_USERPTR_FOR_PAGED_MEM"
 PIN = "SGLANG_PLE_PIN_MEMORY"
 OFFLOAD = "--ple-offload-embedding"
@@ -52,7 +54,7 @@ def test_offload_preserves_existing_recipe(checkpoint, backend, view):
     baseline, _ = resolve(checkpoint, *args)
     env, sources = resolve(checkpoint, OFFLOAD, *backend, *args)
     assert HSA not in baseline
-    assert env == {**baseline, HSA: "0"}
+    assert env == {**baseline, HSA: "0", ALLOC: THRESHOLD}
     assert sources[HSA] == "auto"
     assert env["SGLANG_HCU_QWEN4_KV_STORAGE"] == env["SGLANG_HCU_QWEN4_PD"] == "1"
     assert env["SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK"] == "256"
@@ -80,7 +82,8 @@ def test_other_tables_and_precision(checkpoint, change):
     config = json.loads(path.read_text())
     config["text_config"].update(change)
     path.write_text(json.dumps(config))
-    assert HSA not in resolve(checkpoint, OFFLOAD)[0]
+    env, _ = resolve(checkpoint, OFFLOAD)
+    assert HSA not in env and ALLOC not in env
 
 
 @pytest.mark.parametrize("hidden_size", [2048, 4096])
@@ -114,7 +117,7 @@ def test_serve_reexec_once(checkpoint, monkeypatch, capsys):
     detection.is_hcu = lambda: True
     monkeypatch.setitem(sys.modules, detection.__name__, detection)
     monkeypatch.setattr(recipes, "_operator_config", lambda: {})
-    for key in (HSA, PIN, recipes.REEXEC_MARKER):
+    for key in (HSA, PIN, ALLOC, "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", recipes.REEXEC_MARKER):
         monkeypatch.delenv(key, raising=False)
     args = ["--model-path", str(checkpoint), OFFLOAD]
     original = [sys.executable, "-m", "sglang.launch_server", *args]
@@ -126,10 +129,35 @@ def test_serve_reexec_once(checkpoint, monkeypatch, capsys):
     (argv, env), = calls
     assert argv == original
     assert env[HSA] == "0"
-    assert HSA not in os.environ
-    assert HSA + "=0(auto)" in capsys.readouterr().err
+    assert env[ALLOC] == THRESHOLD
+    assert HSA not in os.environ and ALLOC not in os.environ
+    log = capsys.readouterr().err
+    assert HSA + "=0(auto)" in log
+    assert f"{ALLOC}={THRESHOLD}(auto)" in log
     for key, value in env.items():
         if key not in os.environ:
             monkeypatch.setenv(key, value)
     assert apply_qwen4_serve_defaults() == {}
     assert len(calls) == 1
+
+
+def test_pinned_ple_allocator_default(checkpoint):
+    env, sources = resolve(checkpoint, OFFLOAD)
+    assert (env[ALLOC], sources[ALLOC]) == (THRESHOLD, "auto")
+    assert env[HSA] == "0"
+    assert ALLOC not in resolve(checkpoint)[0]
+    assert ALLOC not in resolve(checkpoint, OFFLOAD, "--ple-offload-backend=file")[0]
+    assert ALLOC not in resolve(checkpoint, OFFLOAD, inherited={PIN: "off"})[0]
+    assert ALLOC not in resolve(checkpoint, OFFLOAD, inherited={HSA: "1"})[0]
+
+
+@pytest.mark.parametrize("key", [ALLOC, "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF"])
+@pytest.mark.parametrize("source", ["inherited", "configured"])
+def test_pinned_ple_allocator_preserves_settings(checkpoint, key, source):
+    custom = "max_split_size_mb:256"
+    env, sources = resolve(checkpoint, OFFLOAD, **{source: {key: custom}})
+    assert env[key] == custom
+    assert sources[key] == ("explicit" if source == "inherited" else "config")
+    if key != ALLOC:
+        assert ALLOC not in env
+    assert env[HSA] == "0"

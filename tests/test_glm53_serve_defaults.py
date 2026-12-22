@@ -3,10 +3,14 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
+from dataclasses import dataclass
 from enum import Enum
 from importlib import import_module
 from pathlib import Path
+from types import MappingProxyType
 from types import SimpleNamespace as NS
+from typing import cast
 from unittest.mock import Mock, patch
 
 from hcu_sglang.serve_defaults import apply_glm53_serve_defaults
@@ -60,6 +64,7 @@ def checkpoint(quant, flash=False):
 
 class Glm53ServeDefaultsTests(unittest.TestCase):
     def setUp(self):
+        self.source = os.getenv("SGLANG_SOURCE_ROOT")
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.path = Path(tmp) / "renamed-int8"
         self.path.mkdir()
@@ -81,6 +86,12 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
             tp_size=8,
             speculative_moe_runner_backend=None,
         )
+        self.resolve_moe(config, view, hcu)
+        self.assertIsNone(view.speculative_moe_runner_backend)
+        return view.moe_runner_backend
+
+    def resolve_moe(self, config, view, hcu=True):
+        runner = view.moe_runner_backend
         args = NS(moe_runner_backend=runner)
         model = NS(hf_config=NS(to_dict=lambda: config) if config else None)
         modules = {
@@ -99,8 +110,234 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
             with patch.object(hooks, "is_hcu", return_value=hcu):
                 self.assertIs(hooks._moe_resolution(args, lambda record: record), args)
         self.assertEqual(args.moe_runner_backend, runner)
-        self.assertIsNone(view.speculative_moe_runner_backend)
-        return view.moe_runner_backend
+
+    def test_flash_ifb_deepep_nextn(self):
+        cases = [
+            ("GLM-5.3-Flash-W4A8-INT4", "slimquant_w4a8", {"quant_method": "slimquant_w4a8"}),
+        ]
+        for method in (None, "w8a8_int8", "compressed-tensors", "compressed_tensors"):
+            metadata = checkpoint("w4a8")["quantization_config"]
+            metadata["quant_method"] = method
+            metadata["config_groups"]["experts"]["weights"]["num_bits"] = 8
+            for quant in ({"quant_method": method}, metadata):
+                cases.append(("GLM-5.3-Flash-W8A8-INT8", "w8a8_int8", quant))
+        for name, method, quant in cases:
+            config = checkpoint(method, flash=True)
+            del config["text_config"]["compression_config"]
+            config["quantization_config"] = quant
+            argv = [
+                "--model-path", "/models/" + name,
+                "--quantization", method, "--moe-a2a-backend", "deepep",
+                "--deepep-mode", "auto", "--tp-size", "8", "--dp-size", "1",
+                "--attn-dp-size", "8", "--ep-size", "8",
+                "--speculative-algorithm", "EAGLE", "--speculative-num-steps", "5",
+                "--speculative-eagle-topk", "1", "--speculative-num-draft-tokens", "6",
+            ]
+            env = {"HCU_SLIMQUANT": "0"} if method == "slimquant_w4a8" else {}
+            with self.subTest(quant=quant), patch.dict(os.environ, env, clear=True):
+                with patch.object(Path, "read_text", autospec=True, return_value=json.dumps(config)) as read:
+                    settings = apply_glm53_serve_defaults(argv)
+                    read.assert_called_once_with(Path(argv[1]) / "config.json")
+                self.assertEqual(settings["SGLANG_USE_DEEPGEMM_MOE"], "1")
+                if env:
+                    self.assertEqual(os.environ["HCU_SLIMQUANT"], "0")
+                options = {k[2:].replace("-", "_"): v for k, v in zip(argv[::2], argv[1::2])}
+                for draft in (None, "auto", "triton"):
+                    view = NS(**options, moe_runner_backend="auto", speculative_moe_runner_backend=draft)
+                    self.resolve_moe(config, view)
+                    self.assertEqual(view.moe_runner_backend, "deep_gemm")
+                    if draft is not None:
+                        self.assertIsNotNone(view.speculative_moe_runner_backend)
+                    if draft == "triton":
+                        self.assertEqual(view.speculative_moe_runner_backend, draft)
+                        continue
+                    with self.draft_backend(view) as backend:
+                        self.assertEqual(view.speculative_moe_runner_backend, "deep_gemm")
+                        self.check_nextn_dispatch(view, config["quantization_config"], backend)
+
+    @contextmanager
+    def draft_backend(self, view):
+        if not self.source:
+            if view.speculative_moe_runner_backend is None:
+                view.speculative_moe_runner_backend = view.moe_runner_backend
+            yield NS(
+                get_moe_runner_backend=lambda: NS(
+                    is_deep_gemm=lambda: view.speculative_moe_runner_backend == "deep_gemm"
+                ),
+                get_moe_a2a_backend=lambda: NS(is_deepep=lambda: view.moe_a2a_backend == "deepep"),
+            )
+            return
+
+        from tests.runtime.owned_models_cpu import load_definitions
+
+        srt = Path(self.source) / "sglang/srt"
+        flags = NS(moe=NS())
+        view.deepep_config = view.moe_ascend_ops_config = view.speculative_moe_a2a_backend = None
+        view.disable_flashinfer_cutlass_moe_fp4_allgather = False
+        overlap = NS(enable_two_batch_overlap=False, enable_single_batch_overlap=False,
+                     tbo_token_distribution_threshold=0)
+        ctx = {
+            "Enum": Enum, "contextmanager": contextmanager, "dataclass": dataclass,
+            "get_flags": lambda: flags, "get_model": lambda: view, "get_spec": lambda: view,
+            "get_exec": lambda: NS(moe=view, overlap=overlap), "register_post_process": lambda fn: fn,
+        }
+        load_definitions(srt / "arg_groups/overrides.py", ["_speculative_moe_runner_default"], ctx)
+        vars(view).update(ctx["_speculative_moe_runner_default"](view))
+        load_definitions(srt / "layers/moe/utils.py", [
+            "MoeA2ABackend", "_MoeRunnerBackendPredicates", "MoeRunnerBackend", "DeepEPMode",
+            "RegisteredMoeRunnerBackend", "resolve_moe_runner_backend", "AscendOpsConfig", "initialize_moe_config",
+            "get_moe_runner_backend", "get_speculative_moe_runner_backend",
+            "get_moe_a2a_backend", "get_speculative_moe_a2a_backend",
+            "_default_speculative_a2a_backend", "speculative_moe_backend_context",
+            "speculative_moe_a2a_backend_context",
+        ], ctx)
+        ctx["initialize_moe_config"]()
+        flags.moe.speculative_context = False
+        with ctx["speculative_moe_backend_context"](), ctx["speculative_moe_a2a_backend_context"]():
+            yield NS(**ctx)
+
+    def check_nextn_dispatch(self, view, metadata, backend):
+        from hcu_sglang.layers import moe, quantization
+
+        class Dispatcher:
+            deepep_mode = NS(
+                enable_normal=lambda: view.deepep_mode in ("auto", "normal"),
+                enable_low_latency=lambda: view.deepep_mode in ("auto", "low_latency"),
+            )
+            quant_config = None
+
+            def set_quant_config(self, config):
+                self.quant_config = config
+
+        current = NS(
+            DeepEPDispatcher=Dispatcher, use_groupgemm=True,
+            _DEEPEP_LL_DISPATCH_USES_QUANT_TYPE=True,
+            DeepEPLLDispatchOutput=NS, DeepEPNormalDispatchOutput=NS,
+            DeepEPLLCombineInput=NS, DeepEPNormalCombineInput=NS,
+        )
+        checker = NS(
+            format_is_deepep_ll=lambda d: d.masked,
+            format_is_deepep_normal=lambda d: not d.masked,
+        )
+
+        class QuantMethod:
+            def __init__(self, config):
+                self.quant_config = config
+
+        class Int8Method(QuantMethod):
+            pass
+
+        class Int8Config:
+            def get_quant_method(self, layer, prefix):
+                return Int8Method(self)
+
+        int8 = NS(W8A8Int8Config=Int8Config, W8A8Int8MoEMethod=Int8Method)
+        if self.source:
+            from tests.runtime.owned_models_cpu import load_definitions
+
+            Dispatcher.deepep_mode = backend.DeepEPMode(view.deepep_mode)
+            int8 = NS(**load_definitions(
+                Path(self.source) / "sglang/srt/layers/quantization/w8a8_int8.py",
+                ["W8A8Int8Config", "W8A8Int8MoEMethod"],
+                {"QuantizationConfig": object, "FusedMoEMethodBase": object, "cast": cast,
+                 "MappingProxyType": MappingProxyType, "List": list, "should_ignore_layer": lambda *args, **kwargs: False},
+            ))
+
+        modules = {name: Mock() for name in (
+            "torch", "lightop", "lightop.activation", "deepgemm", "compressed_tensors.quantization",
+            "sglang.srt.batch_overlap.single_batch_overlap", "sglang.srt.runtime_context",
+            "sglang.srt.layers.offloader", "sglang.srt.layers.moe.moe_runner.deep_gemm",
+            "sglang.srt.layers.moe.utils", "sglang.srt.model_executor.runner",
+            "sglang.srt.layers.quantization.unquant", "sglang.srt.environ",
+            "hcu_sglang.layers.moe.deepep_ep_kernels",
+            "hcu_sglang.layers.quantization.hcu_deepgemm_w8a8_utils",
+        )}
+        modules.update({
+            "sglang.srt.utils": Mock(get_bool_env_var=lambda key, default="0": os.getenv(key, default) == "1"),
+            "sglang.srt.layers.moe": backend,
+            "sglang.srt.layers.moe.token_dispatcher": NS(DispatchOutputChecker=checker),
+            "sglang.srt.layers.moe.token_dispatcher.deepep": current,
+            "sglang.srt.layers.linear": NS(LinearBase=type("LinearBase", (), {})),
+            "sglang.srt.layers.moe.fused_moe_triton": NS(FusedMoE=NS),
+            "sglang.srt.layers.quantization.base_config": NS(QuantizationConfig=object, FusedMoEMethodBase=object),
+            "sglang.srt.layers.quantization.compressed_tensors.utils": NS(should_ignore_layer=lambda *args: False),
+            "sglang.srt.layers.quantization.w8a8_int8": int8,
+            "hcu_sglang.layers.moe.deepep_current": current,
+            "hcu_sglang.layers.quantization.compressed_marlin": NS(SlimQuantCompressedTensorsMarlinConfig=type("Marlin", (), {})),
+            "hcu_sglang.layers.quantization.slimquant_w4a8": NS(SlimQuantW4A8Int8MoEMethod=QuantMethod),
+        })
+        with (
+            patch.dict(sys.modules, modules),
+            patch.dict(vars(moe), deepep_current=current),
+            patch.dict(vars(quantization)),
+        ):
+            self.assertTrue(import_module("hcu_sglang.layers.moe.deepgemm_int8").requested())
+            hooks = import_module("hcu_sglang.layers.moe.deepep_fp8")
+            w8 = import_module("hcu_sglang.layers.moe.deepep_int8")
+            w4 = import_module("hcu_sglang.layers.moe.deepep_w4a8")
+            slim = import_module("hcu_sglang.layers.quantization.slimquant_config")
+            is_slim = view.quantization == "slimquant_w4a8"
+            for mixed in ((False, True) if is_slim else (False,)):
+                layer = NS(dispatcher=Dispatcher(), moe_runner_config=NS(activation="silu"))
+                hipc = is_slim and not mixed
+                if is_slim:
+                    config = slim.SlimQuantW4A8Int8Config(dict(metadata, moe_int8_layers=[3] if mixed else []))
+                    config.apply_weight_name_mapper(NS(apply_list=lambda xs: [x.replace("layers.3", "decoder") for x in xs]))
+                else:
+                    config = int8.W8A8Int8Config()
+                layer.quant_method = config.get_quant_method(layer, "model.decoder.mlp.experts")
+                self.assertIs(isinstance(layer.quant_method, int8.W8A8Int8MoEMethod), not hipc)
+                hooks.around_ep_init(lambda layer, quant_config: None, layer, quant_config=config)
+                self.assertIs(layer.use_int8_w8a8_deepgemm, not hipc)
+                if hipc:
+                    self.assertTrue(layer._hcu_slimquant_w4a8_hipc)
+                    self.assertTrue(layer._hcu_slimquant_w4a8_contiguous_hipc)
+                else:
+                    self.assertTrue(layer.dispatcher.quant_config["hcu_w8a8_int8_dispatch"])
+                for masked, layout in ((True, "masked"), (False, "contiguous")):
+                    dispatch = NS(masked=masked, topk_ids=1, topk_weights=1)
+                    target = f"run_{layout}_moe_core" if hipc else f"forward_groupgemm_w8a8_int8_{layout}"
+                    with patch.object(w4 if hipc else w8, target) as kernel:
+                        hooks.around_run_moe_core(Mock(side_effect=AssertionError), layer, dispatch)
+                        kernel.assert_called_once_with(layer, dispatch)
+
+    def test_flash_fp8_excludes_cli_int8(self):
+        config = checkpoint("fp8", flash=True)
+        settings = self.apply(config, "--quantization", "w8a8_int8", "--ep-size", "8",
+                              "--moe-a2a-backend", "deepep")
+        self.assertEqual(settings["SGLANG_USE_FP8_W8A8_MOE"], "1")
+        self.assertNotIn("SGLANG_INT8_DEEPGEMM_ASM", settings)
+        view = NS(
+            model_path=str(self.path), quantization="w8a8_int8", moe_a2a_backend="deepep",
+            moe_runner_backend="auto", speculative_moe_runner_backend="auto",
+        )
+        self.resolve_moe(config, view)
+        self.assertEqual(view.moe_runner_backend, "auto")
+        self.assertEqual(view.speculative_moe_runner_backend, "auto")
+
+    def test_flash_runner_exclusions(self):
+        for method in ("slimquant_w4a8", "w8a8_int8"):
+            config = checkpoint(method, flash=True)
+            self.assertEqual(self.resolve_runner(config), "deep_gemm")
+            self.assertEqual(self.resolve_runner(config, hcu=False), "auto")
+            self.assertEqual(self.resolve_runner(config, a2a="none"), "auto")
+            self.assertEqual(self.resolve_runner(config, runner="triton"), "triton")
+            other = checkpoint(method, flash=True)
+            other["text_config"]["hidden_size"] = 6144
+            self.assertEqual(self.resolve_runner(other), "auto")
+            view = NS(
+                model_path=str(self.path), moe_a2a_backend="deepep", moe_runner_backend="auto",
+                speculative_moe_runner_backend="auto", speculative_moe_a2a_backend="none",
+            )
+            self.resolve_moe(config, view)
+            self.assertEqual(view.moe_runner_backend, "deep_gemm")
+            self.assertEqual(view.speculative_moe_runner_backend, "auto")
+            view.speculative_moe_a2a_backend = "deepep"
+            self.resolve_moe(config, view)
+            self.assertEqual(view.speculative_moe_runner_backend, "deep_gemm")
+            with patch.dict(os.environ, {"SGLANG_USE_DEEPGEMM_MOE": "0"}):
+                self.assertEqual(self.resolve_runner(config), "auto")
+        self.assertEqual(self.resolve_runner(checkpoint("slimquant_w4a8_marlin", True)), "auto")
 
     def test_glm53_deepep_runner_and_quant_method(self):
         config = checkpoint("w4a8")

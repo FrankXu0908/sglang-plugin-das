@@ -330,6 +330,11 @@ def around_skip_replicated_state(original, manager):
 def register_hooks() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    if is_hcu() and sglang_has_kv_storage():
+        from hcu_sglang.disagg import encoder_receiver
+
+        encoder_receiver.register_hooks()
+
     if use_qwen4_kv_storage():
         from sglang.srt.environ import envs
 

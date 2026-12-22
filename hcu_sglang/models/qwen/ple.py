@@ -60,7 +60,7 @@ def dp_reduce_scatter_etp(
     if global_tokens.shape[0] < _etp_rs_min_tokens():
         # Small-message regime: reduce-scatter (and reduce_scatterv) lose to
         # the fused all-reduce on tiny payloads; keep the legacy pair.
-        tensor_model_parallel_all_reduce(global_tokens)
+        global_tokens = tensor_model_parallel_all_reduce(global_tokens)
         dp_scatter(local_tokens, global_tokens, forward_batch)
         return
     if get_parallel().attn_cp_size == 1 and _is_etp_reduce_scatter_shape_ok(
@@ -87,7 +87,7 @@ def dp_reduce_scatter_etp(
                 global_tokens, output=local_tokens[:n], sizes=sizes
             )
             return
-    tensor_model_parallel_all_reduce(global_tokens)
+    global_tokens = tensor_model_parallel_all_reduce(global_tokens)
     dp_scatter(local_tokens, global_tokens, forward_batch)
 
 
