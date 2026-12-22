@@ -1,60 +1,35 @@
-"""HCU platform discovery for multimodal generation."""
+"""HCU Diffusion compatibility helpers.
 
-from __future__ import annotations
-
-import importlib.util
-import subprocess
-import sys
-from typing import Callable, Optional
+Platform selection is owned by the HCU adapter entry point. This plugin must
+not replace it with a forced RocmPlatform.
+"""
 
 
-_DEVICE_COUNT_PREFIX = "HCUSMI_DEVICE_COUNT="
 
+def install_wan_fsdp_qkv_storage_guard() -> None:
+    """Let Wan skip fused-QKV probing after FSDP owns parameter storage.
 
-def probe_hcusmi_device_count() -> int:
-    probe = f'''\
-import hcusmi
-hcusmi.hcusmi_init()
-try:
-    print("{_DEVICE_COUNT_PREFIX}" + str(len(hcusmi.hcusmi_get_processor_handles())))
-finally:
-    hcusmi.hcusmi_shut_down()
-'''
-    result = subprocess.run(
-        [sys.executable, "-c", probe],
-        capture_output=True,
-        check=True,
-        text=True,
-        timeout=10,
+    Wan's generic post_load_weights probe assumes ordinary persistent
+    parameter storage. FSDP may already have replaced a parameter with a flat,
+    sharded, or released storage view at this point. The upstream probe should
+    treat that state as not fuseable and keep loading. This guard belongs in
+    the plugin until the generic storage check is upstreamed to SGLang.
+    """
+    from sglang.multimodal_gen.runtime.models.dits.wanvideo import (
+        WanTransformerBlock,
     )
-    for line in reversed(result.stdout.splitlines()):
-        if line.startswith(_DEVICE_COUNT_PREFIX):
-            return int(line.removeprefix(_DEVICE_COUNT_PREFIX))
-    raise RuntimeError("hcusmi probe did not report a device count")
 
+    original = WanTransformerBlock._fused_qkv
+    if getattr(original, "_hcu_fsdp_storage_guard", False):
+        return
 
-def around_rocm_platform_plugin(
-    original: Callable[[], Optional[str]],
-) -> Optional[str]:
-    try:
-        if (
-            importlib.util.find_spec("hcusmi") is not None
-            and probe_hcusmi_device_count() > 0
-        ):
-            return "sglang.multimodal_gen.runtime.platforms.rocm.RocmPlatform"
-    except Exception:
-        pass
-    return original()
+    def guarded(self, device):
+        try:
+            return original(self, device)
+        except RuntimeError as exc:
+            if "invalid python storage" not in str(exc):
+                raise
+            return None
 
-
-def register_hooks(registry=None) -> None:
-    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-
-    if registry is not None:
-        HookRegistry = registry
-
-    HookRegistry.register(
-        "sglang.multimodal_gen.runtime.platforms.rocm_platform_plugin",
-        around_rocm_platform_plugin,
-        HookType.AROUND,
-    )
+    guarded._hcu_fsdp_storage_guard = True
+    WanTransformerBlock._fused_qkv = guarded
