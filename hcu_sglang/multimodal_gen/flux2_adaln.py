@@ -9,15 +9,15 @@ import subprocess
 import torch
 
 
-@lru_cache(maxsize=1)
-def _library():
+@lru_cache(maxsize=2)
+def _library(arch="gfx938"):
     import fcntl
 
     compiler = shutil.which("hipcc")
     if compiler is None:
         return None
     source = Path(__file__).with_name("csrc") / "flux2_adaln.hip"
-    flags = ("-std=c++17", "-O3", "-fPIC", "-shared", "--offload-arch=gfx938", "-ffp-contract=off")
+    flags = ("-std=c++17", "-O3", "-fPIC", "-shared", f"--offload-arch={arch}", "-ffp-contract=off")
     identity = source.read_bytes() + repr((str(Path(compiler).resolve()), torch.version.hip, flags)).encode()
     cache = Path.home() / ".cache/hcu_sglang/flux2_adaln" / hashlib.sha256(identity).hexdigest()[:24]
     cache.mkdir(parents=True, exist_ok=True)
@@ -35,6 +35,8 @@ def _library():
     lib = ctypes.CDLL(str(binary))
     lib.launch.argtypes = [ctypes.c_int] + [ctypes.c_void_p] * 7 + [ctypes.c_float, ctypes.c_void_p]
     lib.launch.restype = ctypes.c_int
+    lib.launch_modulate.argtypes = [ctypes.c_int] + [ctypes.c_void_p] * 5
+    lib.launch_modulate.restype = ctypes.c_int
     return lib
 
 
@@ -70,4 +72,20 @@ def layernorm_modulate_hcu(x, scale, shift, eps):
     )
     if error:
         raise RuntimeError(f"FLUX.2 LayerNorm modulation HIP launch failed: {error}")
+    return output
+
+
+def post_layernorm_modulate_gfx936(normalized, scale, shift):
+    lib = _library("gfx936")
+    if lib is None:
+        raise RuntimeError("hipcc is unavailable")
+    output = torch.empty_like(normalized)
+    with torch.cuda.device(normalized.device):
+        stream = torch.cuda.current_stream(normalized.device).cuda_stream
+        error = lib.launch_modulate(
+            normalized.numel() // 4096, normalized.data_ptr(),
+            scale.data_ptr(), shift.data_ptr(), output.data_ptr(), stream,
+        )
+    if error:
+        raise RuntimeError(f"FLUX.2 post-LayerNorm modulation HIP launch failed: {error}")
     return output

@@ -21,6 +21,32 @@ __device__ Packed insert(Packed value, BF16 element, int lane) {
     return value | (Packed(__builtin_bit_cast(uint16_t, element)) << (lane * 16));
 }
 
+__global__ void modulate(const Packed* input, const Packed* scale, const Packed* shift,
+                         Packed* output, int vectors) {
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= vectors) return;
+    const int column = index % (width / 4);
+    const Packed x = input[index];
+    const Packed s = scale[column];
+    const Packed t = shift[column];
+    Packed y = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const BF16 gain(1.f + get(s, i));
+        const BF16 scaled(get(x, i) * float(gain));
+        y = insert(y, BF16(float(scaled) + get(t, i)), i);
+    }
+    output[index] = y;
+}
+
+extern "C" int launch_modulate(int rows, const Packed* x, const Packed* scale,
+                               const Packed* shift, Packed* output, hipStream_t stream) {
+    const int vectors = rows * (width / 4);
+    modulate<<<(vectors + threads - 1) / threads, threads, 0, stream>>>(
+        x, scale, shift, output, vectors);
+    return hipGetLastError();
+}
+
 __device__ Stats merge(Stats b, Stats a, float n) {
     const float delta = b.mean - a.mean;
     return {fmaf(0.5f, a.mean, 0.5f * b.mean),

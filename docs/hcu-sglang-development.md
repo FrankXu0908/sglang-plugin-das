@@ -7496,6 +7496,16 @@ Adapter 和其他模型的启动默认值保持不变。
 
 早期隔离实验使用社区 SGLang 1.0.0、BW1101 gfx938、BF16、单卡 eager、1024×1024、4 步。各配置 15 次，基线、联合 8 B 和联合 16 B 混合版 HTTP 中位数分别为 1750.91、1686.94、1684.31 ms，同提示词和轮次的 JPEG SHA-256 一致。16 B 算子对拍覆盖五种行数、四种输入种子和有无残差。该性能数据来自隔离实验，验证范围集中于单卡 eager。
 
+### 2026-12-23 Klein 9B gfx936 LayerNorm modulation
+
+基线为 SGLang 1.0.0、adapter-das `b6c8735e`、sglang-plugin-das `a4288e0`、DTK 26.10 和 Torch 2.13.0，单卡 BW1000/gfx936（64 GB）。将原完整 HIP AdaLN 编译到 gfx936 后，88 组输入均出现 NaN。隔离探针观察到 `v_rcp_f32` 内联汇编对部分倒数输入返回 Inf。更换除法或编译器 reciprocal intrinsic 后仍有 52/88 组与 PyTorch LayerNorm 的 BF16 结果逐位不一致。
+
+采用原生 LayerNorm 与 HIP 缩放、偏移融合的两阶段实现。`_flux2_norm_modulate` 的 AROUND Hook 接受单卡 gfx936、Klein 9B、连续 BF16 `[1, S, 4096]`、`S >= 512`、无 affine 的 LayerNorm（`eps=1e-6`）及满足 8 B 对齐的 modulation 行。HIP 保留每一步 BF16 舍入，编译缓存含目标架构。既有逐位验证和回退机制继续使用。原 gfx938 完整归约路径以及其他融合 Hook 的 gfx938 准入沿用原实现。
+
+直接调用实际源码的 HIP 入口，覆盖 11 种行数、两种对齐、四个种子，88/88 组逐位一致。包含 100 次调用的三轮 GPU event 中位值，512 行的 LayerNorm + modulation 从 60.15 μs 降为 46.09 μs，1024 行从 98.60 μs 降为 55.39 μs，4096 行从 311.84 μs 降为 185.92 μs。
+
+在真实单卡 BF16 服务中记录到 512、544、1024、1536、4096、4608 行的 Hook 验证成功。固定提示词、seed 42、4 步，512×512 和 1024×1024 各三轮，生成 PNG 的 SHA-256 全部与优化前对应图片一致。1024×1024 首次基线推理耗时 3.939 s，优化后分别为 3.583、3.372、3.361 s。基线只执行一次，端到端性能数据用于功能回归参考。新增 runtime 测试 21 项全部通过，既有 diffusion 注册测试在 release 基线和本改动均出现相同的 13 项失败（模拟平台缺少 `is_cuda` 等接口）。本次未验证 gfx938 硬件或多卡 FLUX。
+
 ### 2026-12-19 Klein 9B FP8 FlashAttention
 
 通过[配置开关](configuration.md#flux2-klein-9b-的-fp8-flashattention)在现有 diffusion 注册器中按需注册双流与单流 forward Hook。复用原投影、输出层和单流 RMSNorm 归约。双流按文本、图像分别写入连续的 QKV 缓冲区，单流直接读取合并投影的跨步视图。Triton 保留归一化及 RoPE 的 BF16 舍入，按本次 DTK 复数乘法的运算顺序处理每八行中的最后两行。V 在前处理的另一个程序组转换，FA 读取三路 E4M3FN，输出 BF16。使用单位缩放，未引入动态缩放。
