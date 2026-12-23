@@ -96,6 +96,8 @@
 
 - [2026-12-23 DeepSeek V4 NextN 草稿权重加载](#2026-12-23-deepseek-v4-nextn-草稿权重加载)
 
+- [2026-12-23 GLM-5.2 INT4 AITER DeepEP 捕图修复](#2026-12-23-glm-52-int4-aiter-deepep-捕图修复)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -7995,3 +7997,10 @@ Qwen3-ASR-1.7B 在 SGLang 1.0.0 中可以通过生成健康检查，但 processo
 
 - 用本地 SGLang 1.0.0 源码中的 NextN 构造与加载方法、HookRegistry 和 CPU PyTorch 隔离执行 `tests/runtime/v4_execution_current.py` 新增用例。修复前复现 `encoder_only` 异常，修复后 `mtp.0.e_proj.weight` 正确写入草稿投影层。模拟并行环境后，空权重、加载后处理和预编译入口检查通过。
 - `tests/runtime/dsv41_epd_cpu.py` 中角色构造和已有属性保留检查通过。全套 21 项中 20 项通过，另 1 项图回放测试在基线上也因找不到 `can_replay_locally` 抛出 `StopIteration`。尚未使用 BW1100 八卡和完整 FP8 权重验证图捕获及推理。
+
+## 2026-12-23 GLM-5.2 INT4 AITER DeepEP 捕图修复
+
+`SlimQuantW4A8Int8AiterMoEMethod` 在 DeepEP 分支按 HIPC 布局打包专家权重后直接返回，未设置分派标志。GLM-5.2 INT4 在 EAGLE target verify 捕图时，`around_run_moe_core` 因此回落到上游废弃的 masked 路径，报 `forward_deepgemm_masked is deprecated`。在 HCU 上复用 `slimquant_deepep.configure_layer`，按实际 DeepEP 模式配置 masked 和 contiguous 分派。未改权重布局、scale 或非 DeepEP 路径。
+
+- `dff3bb3c` 上用 CPU 张量运行 `tests/runtime/deepep_w4a8.py`，模拟设备属性和打包内核。新增用例在修复前的 auto、low_latency、normal 三个子项均未调用 `set_quant_config`，修复后均通过，样例 scale 不变。原文件 15/16 通过，修复后 16/17 通过；两者均在 `test_auto_low_latency_removes_the_shared_weight_padding` 因测试层缺少 `dispatcher` 报错。
+- 此前在 `98751f9b` 上用同一配置调用加诊断日志做八卡隔离验证：SGLang 1.0.0、`slimquant_w4a8_marlin`、AITER、TP8/EP8、Attention DP8、DeepEP auto、EAGLE 3/1/4，关闭 prefill Graph，decode Graph full。原包启动失败；补丁下八个 rank 完成 target verify 捕图（BS 1–4），服务就绪，短答和 HumanEval 各 3/3。GPQA Diamond 严格评分 0/3（两条格式错误），未进入全量。未在当前提交上重跑八卡或验证其他模型，不作精度和性能结论。

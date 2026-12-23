@@ -92,6 +92,48 @@ class DeepEPW4A8Tests(unittest.TestCase):
         self.assertEqual(combined.hidden_states.dtype, torch.bfloat16)
 
 
+    def test_aiter_packed_weights_configure_deepep_hipc(self):
+        import deepgemm
+        from hcu_sglang.layers.moe import deepep_current
+        from hcu_sglang.layers.quantization import slimquant_w4a8_marlin as marlin
+
+        method = SimpleNamespace(use_deepep=True, quant_config=Mock())
+        for mode, masked, contiguous in (
+            (DeepEPMode.AUTO, True, True),
+            (DeepEPMode.LOW_LATENCY, True, False),
+            (DeepEPMode.NORMAL, False, True),
+        ):
+            dispatcher = object.__new__(deepep_current.DeepEPDispatcher)
+            dispatcher.deepep_mode = mode
+            dispatcher.quant_config = {}
+            dispatcher.set_quant_config = Mock()
+            layer = SimpleNamespace(
+                dispatcher=dispatcher,
+                moe_runner_config=SimpleNamespace(activation="silu"),
+                w13_weight=torch.zeros(1, 8, 4, dtype=torch.int8),
+                w2_weight=torch.zeros(1, 8, 2, dtype=torch.int8),
+                w13_weight_scale=torch.full((1, 8, 1), 0.5),
+                w2_weight_scale=torch.full((1, 8, 1), 0.25),
+            )
+            with (
+                self.subTest(mode=mode),
+                patch.object(marlin, "_is_hcu", True),
+                patch.object(deepep_current, "use_groupgemm", True),
+                patch.object(deepep_current, "_DEEPEP_LL_DISPATCH_USES_QUANT_TYPE", True),
+                patch.object(deepgemm, "pack_w4a8_moe_hipc_weight", side_effect=torch.clone),
+            ):
+                marlin.SlimQuantW4A8Int8AiterMoEMethod.process_weights_after_loading(
+                    method, layer
+                )
+                dispatcher.set_quant_config.assert_called_once()
+                config = dispatcher.set_quant_config.call_args.args[0]
+                self.assertEqual(config.get("hcu_slimquant_w4a8_masked_hipc", False), masked)
+                self.assertEqual(config.get("hcu_slimquant_w4a8_contiguous_hipc", False), contiguous)
+                self.assertEqual(layer._hcu_slimquant_w4a8_hipc, masked)
+                self.assertEqual(layer._hcu_slimquant_w4a8_contiguous_hipc, contiguous)
+                self.assertTrue(torch.all(layer.w13_weight_scale == 0.5))
+                self.assertTrue(torch.all(layer.w2_weight_scale == 0.25))
+
     def test_masked_dispatch_config_leaves_normal_dispatch_untouched(self):
         from hcu_sglang.layers.moe import deepep_current, deepep_w4a8
 

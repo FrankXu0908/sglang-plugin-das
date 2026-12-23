@@ -2207,6 +2207,10 @@ class SlimQuantW4A8Int8AiterMoEMethod:
             layer.w2_weight_scale = Parameter(
                 layer.w2_weight_scale.data * scale_mul, requires_grad=False
             )
+            if _is_hcu:
+                from hcu_sglang.layers.quantization.slimquant_deepep import configure_layer
+
+                configure_layer(layer)
             self._ep_use_marlin = False
             return
 
