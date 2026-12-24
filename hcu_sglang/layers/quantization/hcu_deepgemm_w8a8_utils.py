@@ -69,6 +69,7 @@ def prepare_w8a8_int8_deepgemm_weights(layer: torch.nn.Module) -> None:
     use_asm = use_int8_deepgemm_asm()
     need_contiguous_layout = True
     need_masked_layout = False
+    share_pair32_layout = False
     from sglang.srt.layers.moe.utils import get_deepep_mode
 
     deepep_mode = get_deepep_mode()
@@ -87,6 +88,11 @@ def prepare_w8a8_int8_deepgemm_weights(layer: torch.nn.Module) -> None:
         if need_masked_layout:
             if use_asm:
                 pack_masked_weight = _pack_w8a8_int8_asm_masked_weight
+            elif need_contiguous_layout and arch in ("gfx936", "gfx938"):
+                share_pair32_layout = True
+                from deepgemm.group_gemm_weight_pack import (
+                    pack_i8_weight_pair32 as pack_masked_weight,
+                )
             else:
                 from deepgemm.group_gemm_weight_pack import (
                     pack_i8_weight_pair32 as pack_masked_weight,
@@ -96,38 +102,52 @@ def prepare_w8a8_int8_deepgemm_weights(layer: torch.nn.Module) -> None:
             pack_int8_weight_enk_to_w6_low_latency as pack_weight,
         )
 
-    w13_weight = layer.w13_weight
-    w2_weight = layer.w2_weight
-
-    layer._w8a8_int8_w13_weight_shape = tuple(w13_weight.shape)
-    layer._w8a8_int8_w2_weight_shape = tuple(w2_weight.shape)
+    layer._w8a8_int8_w13_weight_shape = tuple(layer.w13_weight.shape)
+    layer._w8a8_int8_w2_weight_shape = tuple(layer.w2_weight.shape)
 
     with torch.no_grad():
-        if need_masked_layout:
-            w13_weight_deepgemm_masked = pack_masked_weight(w13_weight).detach()
-            w2_weight_deepgemm_masked = pack_masked_weight(w2_weight).detach()
-        if need_contiguous_layout:
-            w13_weight_deepgemm = pack_weight(w13_weight).detach()
-            w2_weight_deepgemm = pack_weight(w2_weight).detach()
+        for name in ("w13", "w2"):
+            weight = getattr(layer, f"{name}_weight")
+            packed_contiguous = None
+            packed_masked = None
+            if share_pair32_layout:
+                # configuration.md: the contiguous packing may rewrite the
+                # input in place, so masked is always packed first. When the
+                # contiguous wrapper also returns pair32 (newer DeepGEMM
+                # unified both wrappers) the duplicate masked packing is
+                # dropped and both consumers share one tensor; the pinned
+                # gedf118 package returns a 3-D vendor layout instead and
+                # the two layouts stay separate. Both buffer names register
+                # the same tensor when sharing.
+                packed_masked = pack_masked_weight(weight).detach()
+                packed = pack_weight(weight).detach()
+                if packed.ndim == 7:
+                    packed_contiguous = packed
+                    packed_masked = packed
+                else:
+                    packed_contiguous = packed
+            else:
+                if need_masked_layout:
+                    packed_masked = pack_masked_weight(weight).detach()
+                if need_contiguous_layout:
+                    packed_contiguous = pack_weight(weight).detach()
+            if packed_contiguous is not None:
+                _register_runtime_buffer(
+                    layer, f"{name}_weight_deepgemm", packed_contiguous
+                )
+            if packed_masked is not None:
+                _register_runtime_buffer(
+                    layer, f"{name}_weight_deepgemm_masked", packed_masked
+                )
+            delattr(layer, f"{name}_weight")
+            del weight
 
-    if need_contiguous_layout:
-        _register_runtime_buffer(layer, "w13_weight_deepgemm", w13_weight_deepgemm)
-        _register_runtime_buffer(layer, "w2_weight_deepgemm", w2_weight_deepgemm)
-    if need_masked_layout:
-        _register_runtime_buffer(
-            layer, "w13_weight_deepgemm_masked", w13_weight_deepgemm_masked
-        )
-        _register_runtime_buffer(
-            layer, "w2_weight_deepgemm_masked", w2_weight_deepgemm_masked
-        )
     layer._w8a8_int8_deepgemm_repacked = True
     layer._w8a8_int8_deepgemm_arch = arch
     layer._w8a8_int8_deepgemm_asm = use_asm
     layer._w8a8_int8_deepgemm_has_contiguous = need_contiguous_layout
     layer._w8a8_int8_deepgemm_has_masked = need_masked_layout
 
-    del layer.w13_weight
-    del layer.w2_weight
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 

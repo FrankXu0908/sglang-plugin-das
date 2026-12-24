@@ -42,13 +42,17 @@ def _module(name, **attributes):
 class _PackingStub:
     """One DeepGEMM packing entry: records every call, returns a tagged tensor."""
 
-    def __init__(self, name, calls):
+    def __init__(self, name, calls, out_shape=None):
         self.name = name
         self.calls = calls
+        # None returns the input shape (the gedf118 vendor layout); a
+        # pair32-unified package instead returns the 7-D packed shape.
+        self.out_shape = out_shape
 
     def __call__(self, weight, **kwargs):
         self.calls.append((self.name, tuple(weight.shape), kwargs))
-        return torch.full(tuple(weight.shape), len(self.calls), dtype=torch.int8)
+        shape = self.out_shape or tuple(weight.shape)
+        return torch.full(shape, len(self.calls), dtype=torch.int8)
 
 
 def _layer(experts=2, n=128, k=256):
@@ -67,6 +71,7 @@ class Int8DeepgemmWeightDispatchTests(unittest.TestCase):
     def setUp(self):
         self.calls = []
         stubs = {name: _PackingStub(name, self.calls) for name in (MARLIN, PAIR32, W6)}
+        self.marlin_stub = stubs[MARLIN]
         self.gemm_calls = []
 
         def m_grouped_i8_gemm_nt_contiguous(a, b, output, m_indices, **kwargs):
@@ -151,19 +156,59 @@ class Int8DeepgemmWeightDispatchTests(unittest.TestCase):
         self.assertFalse(layer._w8a8_int8_deepgemm_has_contiguous)
         self.assertTrue(layer._w8a8_int8_deepgemm_has_masked)
 
-    def test_hcu_auto_mode_prepares_the_marlin_contiguous_and_pair32_masked_buffers(self):
-        self.set_mode(AUTO)
-        layer = _layer()
-        W.prepare_w8a8_int8_deepgemm_weights(layer)
-        self.assertEqual([(name, shape) for name, shape, _ in self.packed()], [
-            (PAIR32, W13), (PAIR32, W2), (MARLIN, W13), (MARLIN, W2),
-        ])
-        self.assertTags(layer, "w13_weight_deepgemm_masked", 1)
-        self.assertTags(layer, "w2_weight_deepgemm_masked", 2)
-        self.assertTags(layer, "w13_weight_deepgemm", 3)
-        self.assertTags(layer, "w2_weight_deepgemm", 4)
-        self.assertTrue(layer._w8a8_int8_deepgemm_has_contiguous)
-        self.assertTrue(layer._w8a8_int8_deepgemm_has_masked)
+    def test_hcu_auto_mode_shares_pair32_buffers_for_contiguous_and_masked(self):
+        for arch in ("gfx936", "gfx938"):
+            with self.subTest(arch=arch), patch.object(W, "get_hcu_gfx_arch", return_value=arch):
+                self.calls.clear()
+                # A pair32-unified DeepGEMM returns the 7-D layout from both
+                # wrappers, which is what makes the sharing valid.
+                self.marlin_stub.out_shape = W13 + (1, 1, 1, 1)
+                self.set_mode(AUTO)
+                layer = _layer()
+                W.prepare_w8a8_int8_deepgemm_weights(layer)
+                # Masked is still packed first; the duplicate pair32 result is
+                # dropped once the contiguous wrapper proves to be pair32 too.
+                self.assertEqual([(name, shape) for name, shape, _ in self.packed()], [
+                    (PAIR32, W13), (MARLIN, W13), (PAIR32, W2), (MARLIN, W2),
+                ])
+                self.assertTags(layer, "w13_weight_deepgemm", 2)
+                self.assertTags(layer, "w13_weight_deepgemm_masked", 2)
+                self.assertTags(layer, "w2_weight_deepgemm", 4)
+                self.assertTags(layer, "w2_weight_deepgemm_masked", 4)
+                self.assertIs(layer.w13_weight_deepgemm, layer.w13_weight_deepgemm_masked)
+                self.assertIs(layer.w2_weight_deepgemm, layer.w2_weight_deepgemm_masked)
+                self.assertTrue(layer._w8a8_int8_deepgemm_has_contiguous)
+                self.assertTrue(layer._w8a8_int8_deepgemm_has_masked)
+
+    def test_auto_mode_packs_separately_when_contiguous_is_the_vendor_layout(self):
+        """gedf118 returns a 3-D vendor layout from the contiguous wrapper.
+
+        configuration.md documents that this pinned package only produces
+        pair32 from the masked wrapper, so the sharing must fall back to
+        two packings and keep masked first (contiguous packing may rewrite
+        the input in place).
+        """
+        for arch in ("gfx936", "gfx938"):
+            with self.subTest(arch=arch), patch.object(W, "get_hcu_gfx_arch", return_value=arch):
+                self.calls.clear()
+                self.set_mode(AUTO)
+                layer = _layer()
+                W.prepare_w8a8_int8_deepgemm_weights(layer)
+                self.assertEqual([(name, shape) for name, shape, _ in self.packed()], [
+                    (PAIR32, W13), (MARLIN, W13), (PAIR32, W2), (MARLIN, W2),
+                ])
+                self.assertTags(layer, "w13_weight_deepgemm_masked", 1)
+                self.assertTags(layer, "w13_weight_deepgemm", 2)
+                self.assertTags(layer, "w2_weight_deepgemm_masked", 3)
+                self.assertTags(layer, "w2_weight_deepgemm", 4)
+                self.assertIsNot(
+                    layer.w13_weight_deepgemm, layer.w13_weight_deepgemm_masked
+                )
+                self.assertIsNot(
+                    layer.w2_weight_deepgemm, layer.w2_weight_deepgemm_masked
+                )
+                self.assertTrue(layer._w8a8_int8_deepgemm_has_contiguous)
+                self.assertTrue(layer._w8a8_int8_deepgemm_has_masked)
 
     def test_asm_switch_packs_the_masked_layout_with_the_plugin_permutation(self):
         os.environ["SGLANG_INT8_DEEPGEMM_ASM"] = "1"
