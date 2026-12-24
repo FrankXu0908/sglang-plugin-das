@@ -3,8 +3,8 @@
 
 """Recipe resolver contracts (CPU only).
 
-Covers the three properties the YAML design exists for and `setdefault` could
-not express:
+Covers the three properties the recipe resolver exists for and `setdefault`
+could not express:
 
   1. precedence is explicit > config > auto > default,
   2. every value carries a traceable source, and
@@ -212,6 +212,13 @@ def test_every_recipe_declares_match_and_env():
 def test_recipe_names_are_unique_and_safe():
     names = [recipes.load_recipe(n)["name"] for n in recipes.list_recipes()]
     assert len(names) == len(set(names))
+
+
+def test_kimi_recipes_are_source_builtins():
+    """Kimi operator defaults must not depend on a sidecar YAML file."""
+    for name in ("kimi-k27-code-w4a16.yaml", "kimi-k3-w4a8.yaml"):
+        assert name in recipes._BUILTIN_RECIPES
+        assert recipes.load_recipe(name)["env"]
 
 
 def test_w4a8_is_not_captured_by_the_bf16_recipe(tmp_path):

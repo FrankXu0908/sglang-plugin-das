@@ -3,8 +3,9 @@
 
 """Model-identity launch recipes: explicit > config > auto > default.
 
-Replaces the per-flag `os.environ.setdefault()` tables with declarative YAML
-recipes plus one resolver that:
+Most recipes are declarative YAML, while the validated Kimi recipes below are
+kept in this module so their operator defaults do not depend on a sidecar YAML
+file.  One resolver:
 
 1. applies a fixed precedence order,
 2. records where every value came from, and
@@ -21,7 +22,7 @@ Precedence (highest first)
   explicit  value already present in the process environment
   config    HCU_CONFIG=<file.yaml> provided by the operator
   auto      derived from launch args (TP/DP/EP/PD/context) at startup
-  default   the built-in recipe shipped next to this module
+  default   the built-in recipe shipped in this module (or next to it)
 
 `auto` exists because some settings are only knowable from the command line:
 a recipe that says "DEEPEP enabled" is wrong for a single-instance launch.
@@ -58,6 +59,84 @@ class RecipeError(RuntimeError):
     """A recipe was selected but cannot be honoured."""
 
 
+# These are intentionally source-level recipes.  Kimi serving used to depend
+# on launch_configs/*.yaml solely to remove the corresponding exports from
+# the cookbook scripts.  Keeping the small, stable operator selection here
+# makes the Plugin self-contained while preserving the same model matching,
+# precedence, and explicit-environment override behaviour.
+_BUILTIN_RECIPES = {
+    "kimi-k27-code-w4a16.yaml": {
+        "version": 1,
+        "name": "kimi-k27-code-w4a16",
+        "hcu_archs": ["gfx938"],
+        "match": {
+            "architecture": "KimiK25ForConditionalGeneration",
+            "model_type": "kimi_k25",
+            "text_model_type": "kimi_k2",
+            "hidden_size": 7168,
+            "n_routed_experts": 384,
+            "moe_intermediate_size": 2048,
+            "num_hidden_layers": 61,
+            "num_experts_per_tok": 8,
+            "dtype": "bfloat16",
+            "family": "w4a16_g32",
+            "quant_method": "compressed-tensors",
+            "quantization": [None, "compressed-tensors"],
+            "tp_size": "8",
+            "ep_size": "1",
+            "pp_size": "1",
+            "moe_runner_backend": "auto",
+        },
+        "env": {
+            "SGLANG_USE_LIGHTOP": "1",
+            "SGLANG_USE_OPT_CAT": "1",
+            "SGLANG_USE_MARLIN_W4A16_MOE": "1",
+            "SGLANG_ROCM_USE_AITER_MOE": "1",
+        },
+    },
+    "kimi-k3-w4a8.yaml": {
+        "version": 1,
+        "name": "kimi-k3-w4a8",
+        "hcu_archs": ["gfx938"],
+        "match": {
+            "family": "kimi_k3_slimquant_w4a8",
+            "text_model_type": "kimi_linear",
+            "hidden_size": 7168,
+            "num_experts": 896,
+            "moe_intermediate_size": 3072,
+            "num_hidden_layers": 93,
+            "dtype": "bfloat16",
+            "quantization": "slimquant_w4a8_marlin",
+            "ep_size": "1",
+            "moe_runner_backend": "auto",
+            "linear_attn_prefill_backend": "flashkda",
+            # Both are validated Kimi deployments: Cookbook TP8+PP2 and the
+            # full-model TP16+PP1 deployment used by K3/K3.1 DSpark.
+            "match_any": [
+                {"tp_size": "8", "pp_size": "2"},
+                {"tp_size": "16", "pp_size": "1"},
+            ],
+        },
+        "env": {
+            "SGLANG_KDA_USE_HCU_OP": "1",
+            "SGLANG_USE_INT4_W4A8": "1",
+            "SGLANG_USE_LIGHTOP_W4A8_MARLIN_MOE": "0",
+        },
+    },
+}
+
+
+def _copy_builtin(name: str) -> dict | None:
+    """Return an isolated source-level recipe, if one exists."""
+    recipe = _BUILTIN_RECIPES.get(name)
+    if recipe is None:
+        return None
+    # Recipes are read by tests and launch code; callers must not mutate the
+    # module constant and affect a later process in the same interpreter.
+    import copy
+    return copy.deepcopy(recipe)
+
+
 # --------------------------------------------------------------------------
 # recipe loading
 
@@ -80,6 +159,9 @@ def load_recipe(name: str) -> dict:
     """Load a bundled recipe by filename; reject path traversal."""
     if not name.endswith(".yaml") or os.path.basename(name) != name:
         raise RecipeError(f"invalid recipe name: {name!r}")
+    builtin = _copy_builtin(name)
+    if builtin is not None:
+        return builtin
     path = RECIPE_DIR / name
     if not path.is_file():
         raise RecipeError(f"unknown recipe: {name} (looked in {RECIPE_DIR})")
@@ -87,7 +169,9 @@ def load_recipe(name: str) -> dict:
 
 
 def list_recipes() -> list[str]:
-    return sorted(p.name for p in RECIPE_DIR.glob("*.yaml"))
+    names = {p.name for p in RECIPE_DIR.glob("*.yaml")}
+    names.update(_BUILTIN_RECIPES)
+    return sorted(names)
 
 
 # --------------------------------------------------------------------------
@@ -231,7 +315,15 @@ def describe_checkpoint(config: dict, args: dict | None = None) -> dict:
 
 def _match_rule(rule: dict, facts: dict, args: dict) -> bool:
     """Every key present in `rule` must equal the observed value."""
+    alternatives = rule.get("match_any")
+    if alternatives is not None:
+        if not isinstance(alternatives, list) or not any(
+            _match_rule(alt, facts, args) for alt in alternatives if isinstance(alt, dict)
+        ):
+            return False
     for key, expected in rule.items():
+        if key == "match_any":
+            continue
         if key == "argv_contains":
             token = str(expected)
             if token not in args.get("_argv", ()):
