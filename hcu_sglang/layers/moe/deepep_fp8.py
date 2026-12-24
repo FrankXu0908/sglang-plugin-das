@@ -100,13 +100,11 @@ def get_deepgemm_marlin_weight_pack_fn(
 def _hcu_legacy_channel_fp8_deepep_enabled() -> bool:
     if not _is_hcu:
         return False
-    if "SGLANG_USE_DEEPGEMM_MOE" in os.environ and not get_bool_env_var(
-        "SGLANG_USE_DEEPGEMM_MOE"
-    ):
+    use_deepgemm = get_bool_env_var("SGLANG_USE_DEEPGEMM_MOE")
+    if "SGLANG_USE_DEEPGEMM_MOE" in os.environ and not use_deepgemm:
         return False
-    if "SGLANG_USE_FP8_W8A8_MOE" in os.environ and not get_bool_env_var(
-        "SGLANG_USE_FP8_W8A8_MOE"
-    ):
+    use_fp8 = get_bool_env_var("SGLANG_USE_FP8_W8A8_MOE")
+    if "SGLANG_USE_FP8_W8A8_MOE" in os.environ and not use_fp8:
         return False
     from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_runner_backend
 
@@ -120,7 +118,17 @@ def _hcu_legacy_channel_fp8_deepep_enabled() -> bool:
         return False
     from hcu_sglang.layers.moe.backend_selection import will_use_aiter_moe
 
-    return not will_use_aiter_moe()
+    if not will_use_aiter_moe():
+        return True
+    from sglang.srt.environ import envs
+
+    return (
+        use_deepgemm
+        and use_fp8
+        and get_bool_env_var("SGLANG_ROCM_USE_AITER_MOE")
+        and not envs.SGLANG_USE_AITER.get()
+        and not envs.SGLANG_INT4_WEIGHT.get()
+    )
 
 
 def _use_hcu_legacy_channel_fp8_deepep(layer) -> bool:
