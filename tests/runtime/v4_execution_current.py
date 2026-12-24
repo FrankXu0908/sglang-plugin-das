@@ -28,6 +28,21 @@ class V4ExecutionTests(unittest.TestCase):
     def test_nextn_constructor_alias_uses_current_platform_layer(self):
         self.assertIs(self.decoder_alias,C.DeepseekV4PlatformDecoderLayer)
 
+    def test_nextn_selects_non_cuda_path_only_for_platform_decoder(self):
+        from sglang.srt.models import deepseek_v4_nextn as nextn
+
+        config = SimpleNamespace(vocab_size=8, hidden_size=4)
+        for decoder, expected_cuda in ((C.DeepseekV4PlatformDecoderLayer, False), (object, True)):
+            with (
+                self.subTest(decoder=decoder),
+                patch.object(nextn, "DeepseekV4DecoderLayer", decoder),
+                patch.object(nextn, "_is_cuda", True),
+                patch.object(nextn, "is_dp_attention_enabled", side_effect=ConstructionStopped),
+            ):
+                with self.assertRaises(ConstructionStopped):
+                    nextn.DeepseekV4ModelNextN(config)
+                self.assertIs(nextn._is_cuda, expected_cuda)
+
     def test_nextn_loads_draft_projection_without_target_init(self):
         from sglang.srt.models import deepseek_v4_nextn as nextn
 

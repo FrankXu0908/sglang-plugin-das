@@ -98,6 +98,8 @@
 
 - [2026-12-23 GLM-5.2 INT4 AITER DeepEP 捕图修复](#2026-12-23-glm-52-int4-aiter-deepep-捕图修复)
 
+- [2026-12-24 DeepSeek V4 NextN 草稿图捕获](#2026-12-24-deepseek-v4-nextn-草稿图捕获)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -8015,6 +8017,12 @@ Qwen3-ASR-1.7B 在 SGLang 1.0.0 中可以通过生成健康检查，但 processo
 - `dff3bb3c` 上用 CPU 张量运行 `tests/runtime/deepep_w4a8.py`，模拟设备属性和打包内核。新增用例在修复前的 auto、low_latency、normal 三个子项均未调用 `set_quant_config`，修复后均通过，样例 scale 不变。原文件 15/16 通过，修复后 16/17 通过；两者均在 `test_auto_low_latency_removes_the_shared_weight_padding` 因测试层缺少 `dispatcher` 报错。
 - 此前在 `98751f9b` 上用同一配置调用加诊断日志做八卡隔离验证：SGLang 1.0.0、`slimquant_w4a8_marlin`、AITER、TP8/EP8、Attention DP8、DeepEP auto、EAGLE 3/1/4，关闭 prefill Graph，decode Graph full。原包启动失败；补丁下八个 rank 完成 target verify 捕图（BS 1–4），服务就绪，短答和 HumanEval 各 3/3。GPQA Diamond 严格评分 0/3（两条格式错误），未进入全量。未在当前提交上重跑八卡或验证其他模型，不作精度和性能结论。
 
+## 2026-12-24 DeepSeek V4 NextN 草稿图捕获
+
+dashhub-862 显式设置 `--moe-runner-backend deep_gemm` 后通过主模型图捕获，随后 NextN 走 CUDA 单张量分支，对 HCU decoder 返回的四元组调用 `flatten` 失败。在 `deepseek_v4/hooks/decoder.py` 注册构造前 Hook，仅当 NextN 引用 `DeepseekV4PlatformDecoderLayer` 时将 NextN 模块的 `_is_cuda` 设为 `False`，复用上游四值解包和延迟 `hc_post` 处理。该设置在进程内持续生效。同步更新 Hook 目标清单和构造分支测试。
+
+- 基于 `a4288e0` 在 BW1100 八卡使用带诊断打印的临时版本验证。SGLang 1.0.0、DeepSeek V4 Flash Channel FP8、TP8、Attention DP8、DeepEP auto、EAGLE 3/1/4 下，主模型和草稿图捕获完成。5 条算术题及 1 条连续生成请求均通过。启动脚本仍需显式选择 `deep_gemm`。
+- 本地去掉诊断打印后，用 SGLang 1.0.0 HookRegistry 和 NextN 构造方法隔离验证。新增用例修复前失败，修复后 HCU 和其他 decoder 分支均通过。CPU 模拟 decoder 和投影，验证上游前向方法处理 0 和 2 个 token 时的四值解包及延迟 `hc_post`。未对去掉打印的版本重跑八卡或全量精度。
 ## 2026-12-24 DeepEP auto 下的 Channel FP8 配方兼容
 
 在 `release/sglang_v1.0.0` 的 `a4288e06` 上复查 #376。SGLang 1.0.0 的 DeepEP 支持 AITER，单独开启 `SGLANG_ROCM_USE_AITER_MOE` 就能让 `will_use_aiter_moe()` 返回真，导致 DeepSeek-V4-Flash 等模型的显式 Channel FP8 配方在 `auto` 下被拦截。

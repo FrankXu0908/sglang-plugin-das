@@ -850,6 +850,7 @@
     "sglang.srt.models.deepseek_v4_dspark.DeepseekV4ForCausalLMDSpark.load_weights",
     "sglang.srt.models.deepseek_v4_mhc._mix_stats_impl",
     "sglang.srt.models.deepseek_v4_mhc.post",
+    "sglang.srt.models.deepseek_v4_nextn.DeepseekV4ModelNextN.__init__",
     "sglang.srt.models.dspark_minimax.DSparkMiniMaxAttention.kv_proj_only",
     "sglang.srt.models.glm4_moe.Glm4MoeMLP.__init__",
     "sglang.srt.models.glm4_moe.Glm4MoeSparseMoeBlock.forward_normal",
