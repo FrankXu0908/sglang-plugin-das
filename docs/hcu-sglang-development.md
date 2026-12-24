@@ -8004,3 +8004,12 @@ Qwen3-ASR-1.7B 在 SGLang 1.0.0 中可以通过生成健康检查，但 processo
 
 - `dff3bb3c` 上用 CPU 张量运行 `tests/runtime/deepep_w4a8.py`，模拟设备属性和打包内核。新增用例在修复前的 auto、low_latency、normal 三个子项均未调用 `set_quant_config`，修复后均通过，样例 scale 不变。原文件 15/16 通过，修复后 16/17 通过；两者均在 `test_auto_low_latency_removes_the_shared_weight_padding` 因测试层缺少 `dispatcher` 报错。
 - 此前在 `98751f9b` 上用同一配置调用加诊断日志做八卡隔离验证：SGLang 1.0.0、`slimquant_w4a8_marlin`、AITER、TP8/EP8、Attention DP8、DeepEP auto、EAGLE 3/1/4，关闭 prefill Graph，decode Graph full。原包启动失败；补丁下八个 rank 完成 target verify 捕图（BS 1–4），服务就绪，短答和 HumanEval 各 3/3。GPQA Diamond 严格评分 0/3（两条格式错误），未进入全量。未在当前提交上重跑八卡或验证其他模型，不作精度和性能结论。
+
+## 2026-12-24 DeepEP auto 下的 Channel FP8 配方兼容
+
+在 `release/sglang_v1.0.0` 的 `a4288e06` 上复查 #376。SGLang 1.0.0 的 DeepEP 支持 AITER，单独开启 `SGLANG_ROCM_USE_AITER_MOE` 就能让 `will_use_aiter_moe()` 返回真，导致 DeepSeek-V4-Flash 等模型的显式 Channel FP8 配方在 `auto` 下被拦截。
+
+- 仅修改 `layers/moe/deepep_fp8.py` 的开关判断。原先被拦截的 `auto` 仅在 `SGLANG_USE_DEEPGEMM_MOE`、`SGLANG_USE_FP8_W8A8_MOE`、`SGLANG_ROCM_USE_AITER_MOE` 同时开启，且全局 `SGLANG_USE_AITER` 和 `SGLANG_INT4_WEIGHT` 均未开启时放行。前三项每次调用读 `get_bool_env_var`，后两项读官方 `envs` 字段的 `.get()`。保留 HCU、DeepEP、层类型、量化、激活和显式关闭检查，显式 runner 与共享后端选择逻辑保持原样。
+- 核对 `deepep_current.py` 的默认 GroupGEMM 路径。初始化传入的 `hcu_legacy_groupgemm` 和 `hcu_w8a8_fp8_dispatch` 让 normal 使用逐 token FP8 和 256 对齐，低延迟使用逐 token 缩放。即使导入时缓存的 FP8 开关为假，逐层标志仍然生效。通信代码未改。
+- 指定 SGLang 1.0.0 解包根目录为 `SGLANG_SOURCE_ROOT`，用 Python 3.12 和 CPU PyTorch 执行 `tests/test_glm53_serve_defaults.py`。矩阵覆盖 2592 组，基线有 4 个开关判断失败子项，修复后通过。仅符合条件的 `DeepEPMoE` 重排权重，普通层保留原权重。IFB 和 decode 分别执行 contiguous 和 masked 分支，检查两次 GEMM 消费的权重对象、合并格式与回退调用。与 `tests/test_hcu_runtime.py` 合计 23 项通过。
+- 测试模拟了打包、通信和设备算子。未在 HCU 上验证多卡通信、实际内核调用、Graph 重放、端到端精度或性能。

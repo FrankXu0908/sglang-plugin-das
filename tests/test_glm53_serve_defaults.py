@@ -480,21 +480,24 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
     def test_channel_fp8_repack_requires_deepep_layer_and_backend(self):
         from functools import cached_property
         from itertools import product
+        from runpy import run_path
+        from typing import NamedTuple
 
         import torch
 
         from tests.runtime.owned_models_cpu import load_definitions
 
         layers = Path(self.source) / "sglang/srt/layers"
+        environ = NS(**run_path(str(layers.parent / "environ.py")))
+        with patch.dict(sys.modules, {"sglang.srt.environ": environ}):
+            run_path("hcu_sglang/environ.py")["register_envs"]()
         strategy = NS(CHANNEL="channel", TOKEN="token", TENSOR="tensor", BLOCK="block")
         flags = NS(moe=NS(a2a_backend=None, runner_backend=None))
         ctx = {
             "torch": torch, "Enum": Enum, "cached_property": cached_property,
             "os": os,
-            "envs": NS(
-                SGLANG_USE_AITER=NS(get=lambda: False),
-                SGLANG_INT4_WEIGHT=NS(get=lambda: False),
-            ),
+            "envs": environ.envs,
+            "NamedTuple": NamedTuple,
             "get_flags": lambda: flags,
             "CompressedTensorsMoEScheme": object, "QuantizationStrategy": strategy,
             "dataclass": dataclass, "MoeQuantInfo": object, "_use_aiter": False, "is_fp8_fnuz": lambda: False,
@@ -518,11 +521,23 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
             ["CompressedTensorsW8A8Fp8MoE"], ctx,
         )
         load_definitions("hcu_sglang/layers/moe/backend_selection.py", ["will_use_aiter_moe"], ctx)
+        load_definitions(layers / "moe/token_dispatcher/base.py", [
+            "DispatchOutputFormat", "DispatchOutputChecker", "CombineInputFormat",
+        ], ctx)
+        load_definitions("hcu_sglang/layers/moe/deepep_current.py", [
+            "DeepEPNormalDispatchOutput", "DeepEPLLDispatchOutput",
+            "DeepEPNormalCombineInput", "DeepEPLLCombineInput",
+        ], ctx)
+        ctx["D"] = NS(
+            DeepEPNormalCombineInput=ctx["DeepEPNormalCombineInput"],
+            DeepEPLLCombineInput=ctx["DeepEPLLCombineInput"],
+        )
         load_definitions("hcu_sglang/layers/moe/deepep_fp8.py", [
             "_hcu_legacy_channel_fp8_deepep_enabled", "around_ep_init",
             "_use_hcu_legacy_channel_fp8_deepep", "around_process_weights", "_register_runtime_buffer",
             "_prepare_dsv4_channel_fp8_deepgemm_weights", "get_deepgemm_marlin_weight_pack_fn",
-            "_get_deepgemm_shuffle_unique",
+            "_get_deepgemm_shuffle_unique", "around_run_moe_core",
+            "forward_groupgemm_w8a8_fp8_contiguous", "forward_groupgemm_w8a8_fp8_masked",
         ], ctx)
         scheme_cls = ctx["CompressedTensorsW8A8Fp8MoE"]
         scheme_cls._register_runtime_buffer = ctx["_register_runtime_buffer"]
@@ -532,6 +547,8 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
             "hcu_sglang.layers.moe.backend_selection": NS(will_use_aiter_moe=ctx["will_use_aiter_moe"]),
             "hcu_sglang.layers.moe.deepep_int8": NS(configure_layer=lambda layer, config: None),
             "sglang.srt.utils": NS(get_bool_env_var=ctx["get_bool_env_var"]),
+            "sglang.srt.environ": environ,
+            "sglang.srt.layers.moe.token_dispatcher": NS(DispatchOutputChecker=ctx["DispatchOutputChecker"]),
             "sglang.srt.layers.moe": NS(
                 get_moe_a2a_backend=ctx["get_moe_a2a_backend"],
                 get_moe_runner_backend=ctx["get_moe_runner_backend"],
@@ -541,21 +558,29 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
                 FusedMoeWeightScaleSupported=ctx["FusedMoeWeightScaleSupported"]
             ),
         }
-        for name, backend, runner, deepgemm, fp8, aiter in product(
+        compat_hits = set()
+        for name, backend, (runner, role), deepgemm, fp8, rocm, aiter, int4 in product(
             ("FusedMoE", "DeepEPMoE"),
             ("none", "mooncake", "deepep"),
-            ("auto", "deep_gemm", "lightop", "triton", "aiter"),
+            (
+                ("auto", "null"), ("auto", "decode"), ("deep_gemm", "decode"),
+                ("lightop", "null"), ("triton", "null"), ("aiter", "null"),
+            ),
             (None, "0", "1"),
             (None, "0", "1"),
             (False, True),
+            (False, True),
+            (False, True),
         ):
             with (
-                self.subTest(layer=name, backend=backend, runner=runner, deepgemm=deepgemm, fp8=fp8, aiter=aiter),
+                self.subTest(
+                    layer=name, backend=backend, runner=runner, role=role,
+                    deepgemm=deepgemm, fp8=fp8, rocm=rocm, aiter=aiter, int4=int4,
+                ),
                 patch.dict(sys.modules, modules),
                 patch.dict(os.environ, clear=True),
             ):
                 ep = 1 if backend == "none" else 8
-                role = "decode" if runner == "deep_gemm" else "null"
                 if deepgemm == fp8 == "1":
                     settings = self.apply(
                         checkpoint("fp8"), "--tp-size", "8", "--ep-size", str(ep), "--attn-dp-size", str(ep),
@@ -568,16 +593,25 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
                         os.environ["SGLANG_USE_DEEPGEMM_MOE"] = deepgemm
                     if fp8 is not None:
                         os.environ["SGLANG_USE_FP8_W8A8_MOE"] = fp8
-                os.environ["SGLANG_ROCM_USE_AITER_MOE"] = "1" if aiter else "0"
+                os.environ["SGLANG_ROCM_USE_AITER_MOE"] = "1" if rocm else "0"
+                if aiter or role == "decode":
+                    os.environ["SGLANG_USE_AITER"] = "1" if aiter else "0"
+                if int4 or role == "decode":
+                    os.environ["SGLANG_INT4_WEIGHT"] = "1" if int4 else "0"
                 flags.moe.a2a_backend = ctx["MoeA2ABackend"](backend)
                 flags.moe.runner_backend = (
                     lightop_backend if runner == "lightop" else ctx["MoeRunnerBackend"](runner)
                 )
+                if backend == "deepep" and runner == "auto":
+                    self.assertIs(ctx["will_use_aiter_moe"](), rocm or aiter or int4)
+                auto = runner == "auto" and not (aiter or int4) and (not rocm or deepgemm == fp8 == "1")
                 enabled = (
                     backend == "deepep" and "0" not in (deepgemm, fp8)
-                    and (runner == "deep_gemm" or (runner == "auto" and not aiter))
+                    and (runner == "deep_gemm" or auto)
                 )
                 self.assertIs(ctx["_hcu_legacy_channel_fp8_deepep_enabled"](), enabled)
+                with patch.dict(ctx, _is_hcu=False):
+                    self.assertFalse(ctx["_hcu_legacy_channel_fp8_deepep_enabled"]())
                 repack = name == "DeepEPMoE" and enabled
                 ctx["get_disagg"] = Mock(return_value=NS(disaggregation_mode=role))
                 contiguous, masked = Mock(side_effect=torch.clone), Mock(side_effect=torch.clone)
@@ -608,6 +642,63 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
                     self.assertEqual(layer.w2_weight_deepgemm.shape, w2.shape)
                 self.assertEqual(contiguous.call_count, 2 if repack and role == "null" else 0)
                 self.assertEqual(masked.call_count, 2 if repack and role == "decode" else 0)
+                if name == "DeepEPMoE":
+                    self.check_channel_fp8_core(ctx, layer, role, repack)
+                    if repack and runner == "auto" and rocm:
+                        self.assertFalse(layer.deprecate_flag)
+                        self.assertTrue(layer.use_fp8_w8a8)
+                        self.assertFalse(layer.use_block_quant)
+                        compat_hits.add(role)
+                        for key, value in (
+                            ("activation", "gelu"), ("gemm1_alpha", 1.0),
+                            ("gemm1_clamp_limit", 1.0), ("local_shared_experts_without_dispatch", True),
+                        ):
+                            with patch.object(layer.moe_runner_config, key, value, create=True):
+                                self.assertFalse(ctx["_use_hcu_legacy_channel_fp8_deepep"](layer))
+                        with patch.object(scheme.weight_quant, "strategy", strategy.BLOCK):
+                            self.assertFalse(ctx["_use_hcu_legacy_channel_fp8_deepep"](layer))
+                        with patch.object(layer, "scheme", NS(weight_quant=scheme.weight_quant)):
+                            self.assertFalse(ctx["_use_hcu_legacy_channel_fp8_deepep"](layer))
+        self.assertEqual(compat_hits, {"null", "decode"})
+
+    def check_channel_fp8_core(self, ctx, layer, role, repack):
+        torch, dispatcher = ctx["torch"], ctx["D"]
+        original = Mock()
+        gemm = Mock()
+        ids, weights = torch.zeros((1, 1), dtype=torch.int64), torch.ones((1, 1))
+        layer.quant_method = layer.scheme
+        layer.moe_runner_config.swiglu_limit = None
+        if role == "decode":
+            x, scales = torch.empty(2, 1, 128, dtype=torch.float8_e4m3fn), torch.ones(2, 1, 1)
+            output = ctx["DeepEPLLDispatchOutput"](x, scales, ids, weights, torch.tensor([1, 0]), 1)
+            sys.modules["deepgemm"].m_grouped_fp8_gemm_nt_masked = gemm
+            ctx["fuse_silu_mul_fp8_quant_ep"] = Mock(return_value=(x[..., :64], scales))
+            expected = dispatcher.DeepEPLLCombineInput
+        else:
+            x, scales = torch.empty(1, 128, dtype=torch.float8_e4m3fn), torch.ones(1, 1)
+            output = ctx["DeepEPNormalDispatchOutput"](x, scales, ids, weights, [256, 0])
+            ctx.update(
+                get_offloader=lambda: NS(forbid_copy_engine_usage=True),
+                copy_list_to_gpu_no_ce=torch.tensor,
+                _ep_scatter_with_optional_lightop=Mock(return_value=(torch.zeros(256), ids)),
+                _ep_gather_with_optional_lightop=Mock(),
+                m_grouped_fp8_gemm_nt_contiguous=gemm,
+                fuse_silu_mul_fp8_quant=Mock(return_value=(x.expand(256, 128)[:, :64], scales.expand(256, 1))),
+            )
+            expected = dispatcher.DeepEPNormalCombineInput
+        result = ctx["around_run_moe_core"](original, layer, output)
+        if not repack:
+            original.assert_called_once_with(layer, output)
+            self.assertIs(result, original.return_value)
+            gemm.assert_not_called()
+            return
+        original.assert_not_called()
+        self.assertIsInstance(result, expected)
+        self.assertIs(result.topk_ids, ids)
+        self.assertIs(result.topk_weights, weights)
+        self.assertEqual(gemm.call_count, 2)
+        self.assertIs(gemm.call_args_list[0].args[1][0], layer.w13_weight_deepgemm)
+        self.assertIs(gemm.call_args_list[1].args[1][0], layer.w2_weight_deepgemm)
 
     def test_flash_fp8_tp8_and_pd(self):
         config = checkpoint("fp8", True)
