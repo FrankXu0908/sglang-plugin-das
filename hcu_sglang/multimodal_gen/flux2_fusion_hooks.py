@@ -9,15 +9,15 @@ from hcu_sglang.utils.detection import get_gcn_arch
 
 
 @lru_cache(maxsize=None)
-def _is_gfx938(device_index):
-    return get_gcn_arch(device_index).split(":", 1)[0] == "gfx938"
+def _device_arch(device_index):
+    return get_gcn_arch(device_index).split(":", 1)[0]
 
 
-def _active(tensor, *, inference=True):
+def _active(tensor, *, inference=True, arch="gfx938"):
     if (
         torch.version.hip is None
         or not tensor.is_cuda
-        or not _is_gfx938(tensor.device.index)
+        or _device_arch(tensor.device.index) != arch
         or torch.compiler.is_compiling()
         or (inference and torch.is_grad_enabled())
     ):
@@ -48,8 +48,8 @@ def _row(row, x):
     )
 
 
-def _can_modulate(x, scale, shift):
-    return _matrix(x) and _row(scale, x) and _row(shift, x) and _active(x)
+def _can_modulate(x, scale, shift, *, arch="gfx938"):
+    return _matrix(x) and _row(scale, x) and _row(shift, x) and _active(x, arch=arch)
 
 
 def _byte_equal(a, b):
@@ -68,6 +68,7 @@ def _gates():
         BitExactFusionGate("FLUX.2 Klein 9B HCU QK RMSNorm", per_signature=True),
         BitExactFusionGate("FLUX.2 Klein 9B HCU full LayerNorm", per_signature=True),
         BitExactFusionGate("FLUX.2 Klein 9B HCU packed LayerNorm modulation", per_signature=True),
+        BitExactFusionGate("FLUX.2 Klein 9B gfx936 post-LayerNorm modulation", per_signature=True),
     )
 
 
@@ -150,6 +151,25 @@ def around_gated_resnorm(original, norm, residual, update, gate, scale, shift):
 
 
 def around_norm_modulate(original, norm, x, scale, shift):
+    if _can_modulate(x, scale, shift, arch="gfx936"):
+        from sglang.multimodal_gen.runtime.models.dits.flux_2 import is_plain_layer_norm
+
+        if (
+            is_plain_layer_norm(norm, x.shape[-1])
+            and norm.eps == 1e-6
+            and x.shape[1] >= 512
+            and all(t.data_ptr() % 8 == 0 for t in (x, scale, shift))
+        ):
+            from hcu_sglang.multimodal_gen.flux2_adaln import post_layernorm_modulate_gfx936
+
+            return _verified_run(
+                _gates()[5],
+                (x.device, x.shape, norm.eps),
+                lambda: post_layernorm_modulate_gfx936(norm(x), scale, shift),
+                lambda: original(norm, x, scale, shift),
+            )
+        return original(norm, x, scale, shift)
+
     if not _can_modulate(x, scale, shift):
         return original(norm, x, scale, shift)
     from sglang.multimodal_gen.runtime.models.dits.flux_2 import is_plain_layer_norm
