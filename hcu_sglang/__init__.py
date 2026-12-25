@@ -183,6 +183,8 @@ def _register() -> None:
     prefill_graph_vote.register_hooks()
     from hcu_sglang import prefill_graph_sync
     prefill_graph_sync.register_hooks()
+    from hcu_sglang import decode_graph_sync
+    decode_graph_sync.register_hooks()
     from hcu_sglang import encoder_swa_replay, encoder_swa_worker
     encoder_swa_replay.register_hooks()
     encoder_swa_worker.register_hooks()

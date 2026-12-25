@@ -104,6 +104,8 @@
 
 - [2026-12-24 DeepSeek V4 MegaMoE 启动预分配](#2026-12-24-deepseek-v4-megamoe-启动预分配)
 
+- [2026-12-24 跨 DP Decode Graph 准入与 DeepEP 状态](#2026-12-24-跨-dp-decode-graph-准入与-deepep-状态)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -8384,3 +8386,17 @@ DTK 26.10、PyTorch HIP 2.13、BW1000、adapter-das `7368595`，在原实验版�
 
 - 修改 `hcu_sglang/models/qwen/qwen3_moe.py`：在 HCU 上为 `sglang.srt.models.qwen3_moe.Qwen3MoeSparseMoeBlock.__init__` 注册 `AROUND` Hook；当 `quant_config.get_name() == "compressed_tensors"` 时以该 `quant_config` 重建 `self.gate = ReplicatedLinear(..., quant_config=quant_config, prefix=add_prefix("gate", prefix))`（若检查点忽略 `gate` 层，由 `CompressedTensorsConfig` 自动回退非量化线性层）。不影响 `modelslim`、在线 `fp8`、`bf16` 及非 HCU 路径。
 - 新增 `tests/test_qwen3_moe_gate_quant.py`（3 项单测），通过本地 `python ci/l0_gate.py` 与 `python -m unittest tests/test_qwen3_moe_gate_quant.py -v`。当前无可用卡，未在 HCU 上进行 `Qwen3-Coder-480B-A35B-Instruct` 实卡整模推理验证。
+
+## 2026-12-24 跨 DP Decode Graph 准入与 DeepEP 状态
+
+SGLang 1.0.0 已提供 `DPShutdownVote`，旧的 prefill 同步入口在该版本跳过注册。插件在 `__init__.py` 单独注册 `decode_graph_sync.py`，并更新 Hook 目标清单。范围限于共享 DeepEP 的跨 DP Decode、Full Prefill 准入和相关 Graph 通信状态。
+
+1. 在调度器已有的两列投票中携带准入结果及通信签名，检查完整的活跃 rank 行。目标模型和 draft extend 共用 decode 票，draft 还需通过 draft 票。保留停机、排空、空批次和 PREBUILT 处理。按各阶段实际请求池的捕获档位、输入宽度和后端 key 检查，允许本地档位不同且通信兼容的图。需要全量 MLP gather 时按全局最大请求数选择档位，捕获能力表不一致时保守回退。
+2. `forward_batch.py` 已复制两张票，并在 idle 返回前调用 `init_mlp_sync_metadata`。在该方法完成后关联本轮决策，保留主模型与草稿模型各自的 token 计数。解析后端时给实际 runner 绑定一次准入检查，保留宿主原有判据。仅对运行时才能确定的 seed、采样和图变体等条件，在首次规划前用已有 TP 组对应的 CPU 组补充投票。同批次重复查询复用结果。多步 EAGLE 检查实际重放的所有步骤，单图多步只检查聚合图。
+3. `deepep_graph.py` 在正式图体采集实际 dispatch、combine 和清理顺序，按后端及完整 `ShapeKey` 记录模式、布局、通信签名和缓冲区身份。预规划期间不改变已接管的图的通信状态。重捕、清空和无通信图分别处理。`layers/moe/deepep_current.py` 将预分配与调度分开，按目标容量、隐藏维度、专家数、有效 top-k 和量化分组核验低延迟布局。模式和布局同时变化时只清理一次，图内已执行的清理不重复提交。
+4. 盲审修复在调度器汇总后、各 rank 取本地计数前检查完整的 `global_num_tokens`。Full Prefill 开启 `SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER` 且有零 token 的 rank 时，整组本轮走 eager，避免单侧清理缓冲区。沿用已有汇总，无额外通信。
+5. 独立 Prefill 跳过 Decode 草稿阶段。Decode 将没有 `capture_bs` 的 `EagerRunner` 和宿主未创建 runner 的 draft extend 记为带阶段名和宽度的 eager 签名。全组一致时保留其余阶段的 Graph 资格。单侧缺图、空捕获表或缺少目标 key 仍会否决对应投票。
+
+本次在 `tests/runtime/decode_graph_sync_cpu.py` 新增 4 项回归，修复前出现 2 项断言失败和 2 项属性错误。修复后用 1.0.0 参考源码的调度、准入及图后端方法模拟设备和通信，宿主和插件批次元数据路径各通过 34 项专项检查。另用宿主方法核对了 Full Prefill 的两侧否决、DSpark 无图草稿和 EAGLE 仅关闭 draft extend 的两种来源（显式禁用、后端不支持）。两侧请求数为 2 和 5 时统一走 eager，2 和 3 且通信兼容时允许重放。通信序列由测试模拟，第二轮只检查到首次 draft dispatch 前。
+
+本地 L0、CI Ruff 规则及差异空白检查通过。盲审前的全仓 unittest 共 794 项，跳过 129 项、错误 32 项、失败 4 项。与干净基线的异常项一致，涉及缺失的宿主和算子依赖，以及既有来源与语法树指纹差异。未改动这些无关契约。尚未验证完整插件加载、八卡 DCP 实际通信、Breakable 回调、换输入重放、端到端精度及性能。
