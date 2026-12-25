@@ -8038,3 +8038,19 @@ Hy3-Channel-INT8-w8a8 在 BW1000（64 GiB，`gfx936`）启用 TP8DP8 + `--deepep
 - 修改 `hcu_sglang/layers/quantization/hcu_deepgemm_w8a8_utils.py`：当 `arch in ("gfx936", "gfx938")`、`not use_asm` 且同时需要 contiguous 与 masked 布局时，先按 `configuration.md` 的顺序打包 masked 布局，再执行 contiguous 打包并校验其输出：为七维 pair32 时丢弃多打的副本，让 `w13_weight_deepgemm_masked`/`w2_weight_deepgemm_masked` 与 `w13_weight_deepgemm`/`w2_weight_deepgemm` 注册同一张量引用；钉定 gedf118 包返回三维 vendor 布局时保持两种布局分别打包；同时改为逐张量（`w13` 后 `w2`）打包并立即释放原权重引用，降低后处理峰值显存。ASM 路径、纯 normal、纯 low_latency 及其他架构保持不变。
 - 更新 `tests/test_int8_deepgemm_weight_dispatch.py`：pair32 统一的包下验证 masked 先打包、副本丢弃后缓冲区对象共用；新增 gedf118（三维 vendor 布局）回退用例验证两种布局分别打包且顺序保持 masked 先行；通过本地 `python ci/l0_gate.py` 并在 SGLang 1.0.0 容器中运行 `tests.test_int8_deepgemm_weight_dispatch` 与 `tests.runtime.compressed_int8`（28/28 通过）。
 - 在 BW1000 8 卡（`gfx936`，64 GiB/卡）与 12-23 镜像（`sglang:1.0.0-ubuntu22.04-dtk2610-py3.12-sf_b090-20261223-2203`）上，通过 `PYTHONPATH` 加载本分支代码，按 `dashhub-284` 完整命令实测 `Hy3-Channel-INT8-w8a8` TP8DP8 + `--deepep-mode auto` + `NEXTN`（2/1/3）+ `slimquant_marlin` + `fp8_e5m2` KV：主模型加载后每卡显存 `42.87 GB`（剩余 `19.68 GB`，不再 OOM），NextN 占 `2.43 GB`（剩余 `17.25 GB`），KV Cache 分配 `50752` tokens，655 s 服务就绪；中英文 `get_weather` 工具调用均返回 `num_calls=1`，基础问答（`42`、`巴黎。`）正确。未测全量 benchmark 精度或吞吐性能。
+
+## 2026-12-24 MiniMax M3.1 DSpark 捕图时补齐 HIP Verify 初始化
+
+SGLang 1.0.0 按 `is_hip()` 的返回值导入稀疏注意力的 HIP 辅助模块并初始化后端。
+HCU Adapter 暴露 CUDA 语义时跳过这两步。原插件只恢复了实例上的 `is_hip`，
+导致 Target Verify 捕图期间 `forward_decode` 找不到 `_hip.verify_num_draft`。
+
+修复沿用 `_restore_hip_verify`，保留原有 HIP、DSpark 及线性草稿链检查。
+缺少模块绑定时使用上游的 `minimax_sparse_backend_hip`，每个后端实例调用一次
+`init_sparse_backend`，随后再启用 HIP Verify。保留原生初始化过的实例和非 DSpark 路径。
+
+在八张 gfx938 96 GB 上以 SGLang 1.0.0、Channel FP8 W8A8、TP8、Attention DP8、
+EP1、内置 TP MoE、FP8 KV、DSpark 7+1 和 32K 上下文复验。
+先复现未绑定模块的异常，再用本分支插件验证，八个 rank 完成 Target Verify 和
+Draft 捕图。算术 9/9、并发数列 16/16。8 条长文检索在上限 1024 时有一条因长度
+截断，改为 4096 后同组复测 8/8。未做全量精度、性能或其他硬件与量化组合的验收。

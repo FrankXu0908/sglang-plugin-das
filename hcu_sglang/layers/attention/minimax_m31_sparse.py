@@ -293,13 +293,18 @@ def _restore_hip_verify(_result, backend, runner):
     # and grouped sparse decode path, including in-graph metadata rebuilds.
     if not torch.version.hip or backend.is_hip:
         return
-    from sglang.srt.layers.attention.minimax_sparse_backend import get_spec
+    from sglang.srt.layers.attention import minimax_sparse_backend as sparse_backend
 
-    spec = get_spec()
+    spec = sparse_backend.get_spec()
     if spec.speculative_algorithm != "DSPARK":
         return
     if spec.speculative_eagle_topk != 1:
         raise ValueError("MiniMax HIP DSpark verification requires a linear draft chain")
+    if not hasattr(sparse_backend, "_hip"):
+        from sglang.srt.layers.attention import minimax_sparse_backend_hip
+
+        sparse_backend._hip = minimax_sparse_backend_hip
+    sparse_backend._hip.init_sparse_backend(backend, spec)
     backend.is_hip = True
 
 

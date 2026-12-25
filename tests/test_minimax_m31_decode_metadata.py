@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -40,3 +41,46 @@ class TestMiniMaxDecodeMetadata(unittest.TestCase):
         self.assertEqual(build.call_count, 6)
         self.assertIsNot(a.table, b.table)
         self.assertIsNone(sparse._decode_metadata.get())
+
+    def test_restore_hip_verify_initializes_each_backend(self):
+        spec = SimpleNamespace(speculative_algorithm="DSPARK", speculative_eagle_topk=1)
+        module = SimpleNamespace(get_spec=lambda: spec)
+
+        def initialize(backend, config):
+            self.assertIs(config, spec)
+            backend._use_grouped_verify_indexer = False
+
+        helper = SimpleNamespace(init_sparse_backend=Mock(side_effect=initialize))
+        attention = SimpleNamespace(
+            minimax_sparse_backend=module, minimax_sparse_backend_hip=helper,
+        )
+        modules = {
+            "sglang.srt.layers.attention": attention,
+            "sglang.srt.layers.attention.minimax_sparse_backend": module,
+        }
+        with patch.dict(sys.modules, modules), patch.object(torch.version, "hip", "6.0"):
+            for _ in range(2):
+                backend = SimpleNamespace(is_hip=False)
+                sparse._restore_hip_verify(None, backend, None)
+                self.assertIs(module._hip, helper)
+                self.assertFalse(backend._use_grouped_verify_indexer)
+                self.assertTrue(backend.is_hip)
+                sparse._restore_hip_verify(None, backend, None)
+            self.assertEqual(helper.init_sparse_backend.call_count, 2)
+
+    def test_restore_hip_verify_skips_non_dspark_and_rejects_branching(self):
+        spec = SimpleNamespace(speculative_algorithm=None, speculative_eagle_topk=2)
+        module = SimpleNamespace(get_spec=lambda: spec)
+        modules = {
+            "sglang.srt.layers.attention": SimpleNamespace(minimax_sparse_backend=module),
+            "sglang.srt.layers.attention.minimax_sparse_backend": module,
+        }
+        backend = SimpleNamespace(is_hip=False)
+        with patch.dict(sys.modules, modules), patch.object(torch.version, "hip", "6.0"):
+            sparse._restore_hip_verify(None, backend, None)
+            self.assertFalse(backend.is_hip)
+            spec.speculative_algorithm = "DSPARK"
+            with self.assertRaisesRegex(ValueError, "linear draft chain"):
+                sparse._restore_hip_verify(None, backend, None)
+            self.assertFalse(backend.is_hip)
+            self.assertFalse(hasattr(module, "_hip"))
