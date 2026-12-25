@@ -8148,3 +8148,21 @@ Draft 捕图。算术 9/9、并发数列 16/16。8 条长文检索在上限 1024
 - 相同组合下 `v4_execution_current.py` 10 项、`v4_defaults_cpu.py` 10 项、`hcu_mega_compat.py` 4 项通过。项目隔离的四项 CPU 接口回归覆盖 EPLB padding、HashTopK 共享槽、Indexer 实参和 SWA slot 原样透传，全部通过。
 - 另以四进程 CPU Gloo 验证 Plugin 注册后保留原生 DP shutdown/drain 路径，DP4、DP2/CP2、WORLD reduce 及 scheduler 回调均通过，metadata 宽度为 13。该验证不等同于 HCU CP8/EP8/PP2 推理验证。
 - 两节点显卡仍被其他进程占用；本次尚未运行完整权重启动、HCU buffer 分配、生成或模型 HumanEval，不能据 CPU/源码检查宣称精度和性能通过。保留服务与真实权重占卡的后续验证条件。
+
+## 2026-12-25 MiniMax-H3 主干 QKV、FC1 和 FC2 的 gfx936 BF16 GEMM
+
+沿用 `MiniMaxH3DiTModel.post_load_weights` 和 `UnquantizedLinearMethod.apply` 两个入口。只为主干的下列三类层打标，保留 TP 权重分片、Q/K/V 和 gate/up 排列、SwiGLU 以及行并行归约。开关默认启用，启动前单独置为 `0` 可关闭对应优化。OutProj 沿用原有开关、分派和 hipBLASLt 实现。
+
+| 主干投影 | 每卡 N × K | 输入行步长（元素） | 独立开关 |
+| --- | --- | --- | --- |
+| `attn.qkv_proj` | 10752 × 5376 | 5376 | `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_QKV_GEMM` |
+| `mlp.fc1` | 14336 × 5376 | 5376 | `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_FC1_GEMM` |
+| `mlp.fc2` | 5376 × 7168 | 7168 或 14336 | `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_FC2_GEMM` |
+
+- 输入 `[M, K]` 与连续权重 `[N, K]` 必须为同卡、16 字节对齐的 BF16 张量，无偏置且末维步长为 1。仅当 `1024 <= M <= 32768` 且 M 为 16 的倍数时尝试。梯度、编译、图捕获和其他布局回退原调用。
+- `minimax_h3_gemm.hip` 将 TileLang HCU 实验内核整理成按 N、K 和输入行步长特化的模板。每个线程块用 512 个线程计算 256×256 输出，K 每次推进 32。两个 LDS 槽共 64 KiB，每轮把四次全局读取和六组 LDS 读取穿插到 64 条 BF16 MMAC 中。按 16 行屏蔽尾块无效读写，FP32 累加后一次转为 BF16。
+- 原地 SwiGLU 将结果写回 FC1 输出的前半行。FC2 直接读取步长为 `(14336, 1)` 的视图，权重行步长和归约维度仍为 7168，无需复制激活。
+- `minimax_h3_gemm.py` 首次命中时用 DTK 的 `aicc` 和 TileLang HCU 头文件将四个入口编译到同一 HSACO。按源码、头文件、编译器版本与参数缓存。多进程通过文件锁和原子替换共享缓存，进程内按设备加载，跟随当前流发射。编译或加载失败会告警并回退，发射错误直接上报。
+- 在仓库根目录执行 `python -m unittest discover -s tests -p 'test_minimax_h3_gemm.py' -v`。确认设备用例实际执行，检查独立开关、形状、尾块、非默认流与原地 SwiGLU 布局。
+- 在 DTK 26.10、PyTorch 2.13、TileLang HCU 0.1.15 和 SGLang 1.0.0 上，使用首层两份 TP 权重分别抽测 80 种 M。QKV、FC1、原地 SwiGLU 后的 FC2 和连续 FC2 共 640 次与原始 apply 逐位一致。8 张 gfx936 逐卡使用测试权重验证 M 为 9456、18384、27296 时的命中与 M 为 1025 时的回退。GEMM、OutProj 和 Diffusion 注册共 21 项测试通过，wheel 包含设备源码。
+- 单卡用首份权重交替计时，每个实现各取 48 个设备事件区间的中位数。M 为 27296 时 FC1 从 12.742 降至 12.242 ms，带步长的 FC2 从 6.618 降至 6.268 ms。未测该组合的整模型端到端收益、并发及其他工具链。
