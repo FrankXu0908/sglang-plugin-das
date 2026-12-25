@@ -38,9 +38,15 @@ def _build():
     include = Path(spec.origin).parent / "src"
     headers = include / "tl_templates/hcu"
     source = Path(__file__).with_name("csrc") / "minimax_h3_gemm.hip"
-    version = subprocess.check_output([compiler, "--version"], stderr=subprocess.STDOUT, timeout=10)
     digest = hashlib.sha256(source.read_bytes())
-    digest.update(repr((compiler, version, torch.version.hip, _FLAGS)).encode())
+    digest.update(repr((compiler, torch.version.hip, _FLAGS)).encode())
+    driver = Path(compiler).resolve()
+    clang = driver.parents[1] / "aillvm/bin/clang++"
+    for tool in (driver, clang):
+        if tool.is_file():
+            with tool.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
     for header in sorted(headers.rglob("*.h")):
         digest.update(header.read_bytes())
     cache = Path(os.environ.get("TORCH_EXTENSIONS_DIR", Path.home() / ".cache/hcu_sglang"))
