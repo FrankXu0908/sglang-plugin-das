@@ -502,6 +502,7 @@
     "sglang.srt.layers.moe.fused_moe_triton.layer.FusedMoE.run_moe_core",
     "sglang.srt.layers.moe.hash_topk.HashTopK.__init__",
     "sglang.srt.layers.moe.hash_topk.HashTopK.forward",
+    "sglang.srt.layers.moe.mega_moe._mega_moe_buffer",
     "sglang.srt.layers.moe.mega_moe.build_mega_moe_experts_weights",
     "sglang.srt.layers.moe.mega_moe.forward_mega_moe",
     "sglang.srt.layers.moe.mega_moe.should_use_mega_moe",

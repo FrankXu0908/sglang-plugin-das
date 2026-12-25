@@ -1672,6 +1672,36 @@ def destroy_mega_moe_symm_buffers() -> None:
     _MEGA_MOE_SYMM_BUFFER.clear()
 
 
+def _mega_moe_buffer(moe):
+    experts = moe.experts
+    return _get_mega_moe_symm_buffer(
+        get_parallel().moe_ep_group.device_group,
+        num_experts=experts.num_experts,
+        num_max_tokens_per_rank=(
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+        ),
+        num_topk=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
+        hidden=moe.config.hidden_size,
+        intermediate_hidden=moe.config.moe_intermediate_size,
+        num_shared_experts=(
+            0 if moe.mega_shared_l1_weights is None else moe.n_shared_experts
+        ),
+        mma_type=_mega_moe_mma_type(experts),
+        runtime=get_hcu_mega_moe_runtime(),
+        quant_mode=(
+            "w4a8"
+            if getattr(experts, "_mega_moe_hcu_w4a8_weights", False)
+            else getattr(experts, "_mega_moe_quant_mode", "fp8")
+        ),
+    )
+
+
+def around_mega_moe_buffer(original, moe):
+    if not _IS_HCU:
+        return original(moe)
+    return _mega_moe_buffer(moe)
+
+
 def around_should_use_mega_moe(original, *args, **kwargs):
     if not _IS_HCU:
         return original(*args, **kwargs)
@@ -1696,6 +1726,7 @@ def register_hooks() -> None:
 
     target = "sglang.srt.layers.moe.mega_moe"
     for name, hook in (
+        ("_mega_moe_buffer", around_mega_moe_buffer),
         ("should_use_mega_moe", around_should_use_mega_moe),
         ("forward_mega_moe", around_forward_mega_moe),
         ("build_mega_moe_experts_weights", around_build_mega_moe_experts_weights),
