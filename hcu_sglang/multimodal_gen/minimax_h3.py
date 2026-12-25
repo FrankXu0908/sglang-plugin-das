@@ -61,9 +61,16 @@ def after_post_load_weights(result: Any, model: Any) -> Any:
         model._resolve_attention_backend_once()
         from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 
-        if get_bool_env_var("SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_QKV_GEMM", "true"):
-            for block in model.blocks:
-                block.attn.qkv_proj._hcu_minimax_h3_qkv = True
+        qkv = get_bool_env_var("SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_QKV_GEMM", "true")
+        fc1 = get_bool_env_var("SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_FC1_GEMM", "true")
+        fc2 = get_bool_env_var("SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_FC2_GEMM", "true")
+        for block in model.blocks:
+            if qkv:
+                block.attn.qkv_proj._hcu_minimax_h3_gemm = "qkv"
+            if fc1:
+                block.mlp.fc1._hcu_minimax_h3_gemm = "fc1"
+            if fc2:
+                block.mlp.fc2._hcu_minimax_h3_gemm = "fc2"
         if get_bool_env_var("SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_OUTPROJ_HIPBLASLT", "true"):
             for block in model.blocks:
                 block.attn.out_proj._hcu_minimax_h3_outproj = True
@@ -71,13 +78,14 @@ def after_post_load_weights(result: Any, model: Any) -> Any:
 
 
 def around_unquantized_linear_apply(original, method, layer, x, bias=None):
-    if getattr(layer, "_hcu_minimax_h3_qkv", False):
-        from hcu_sglang.multimodal_gen.minimax_h3_qkv import try_qkv
+    projection = getattr(layer, "_hcu_minimax_h3_gemm", None)
+    if projection is not None:
+        from hcu_sglang.multimodal_gen.minimax_h3_gemm import try_gemm
 
-        output = try_qkv(x, layer.weight, bias)
+        output = try_gemm(projection, x, layer.weight, bias)
         if output is not None:
             return output
-    elif getattr(layer, "_hcu_minimax_h3_outproj", False):
+    if getattr(layer, "_hcu_minimax_h3_outproj", False):
         from hcu_sglang.multimodal_gen.minimax_h3_outproj import try_outproj
 
         output = try_outproj(x, layer.weight, bias)

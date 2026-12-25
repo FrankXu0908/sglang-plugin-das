@@ -4,11 +4,10 @@
 #include <tl_templates/hcu/threadblock_swizzle.h>
 
 namespace {
-constexpr int K = 5376;
-constexpr int N = 10752;
+constexpr int BufferStrideBits = 13;
+constexpr int BufferStride = (1 << BufferStrideBits) / sizeof(bfloat16_t);
 constexpr int Tile = 256;
 constexpr int BlockK = 32;
-constexpr int Stages = K / BlockK;
 constexpr int StageBytes = Tile * BlockK * sizeof(bfloat16_t);
 constexpr int WaitFourLoads = 0x0f74;
 constexpr int WaitAllLoads = 0x0f70;
@@ -26,12 +25,14 @@ struct Panel {
     unsigned lds;
 };
 
-template <int Slot, int Half>
+template <int Slot, int Half, int Stride>
 __device__ __forceinline__ void load(Panel p, int k) {
     int tid = threadIdx.x;
     int group = p.tile * 16 + Half * 8 + ((tid & 63) >> 3);
     int index = (tid >> 2) & 1;
-    int offset = group * 16 * K + (tid >> 6) * 2 * K + index * 1280 + (tid & 3) * 8;
+    static_assert(Stride >= BufferStride);
+    int offset = (group * 16 + (tid >> 6) * 2) * Stride
+               + index * (Stride - BufferStride) + (tid & 3) * 8;
     unsigned addr = p.lds + Slot * StageBytes + Half * (StageBytes / 2);
     auto dst = reinterpret_cast<__attribute__((address_space(3))) int *>(uintptr_t(addr));
     __builtin_amdgcn_struct_buffer_load_async_lds(
@@ -69,19 +70,19 @@ __device__ __forceinline__ void mma(float32x4* c, const Fragments& f) {
     __builtin_amdgcn_sched_barrier(0);
 }
 
-template <int Slot, bool Drain = false>
+template <int K, int Lda, int Slot, bool Drain = false>
 __device__ __forceinline__ void step(float32x4* c, Fragments* f, const bfloat16_t* lds,
                                      Panel a, Panel b, int k) {
     constexpr int Next = 1 - Slot;
     if constexpr (!Drain) {
         __builtin_amdgcn_sched_barrier(0);
-        load<Slot, 0>(b, k);
+        load<Slot, 0, K>(b, k);
         mma<0, 7>(c, f[Slot]);
-        load<Slot, 0>(a, k);
+        load<Slot, 0, Lda>(a, k);
         mma<7, 14>(c, f[Slot]);
-        load<Slot, 1>(b, k);
+        load<Slot, 1, K>(b, k);
         mma<14, 20>(c, f[Slot]);
-        load<Slot, 1>(a, k);
+        load<Slot, 1, Lda>(a, k);
         tl::cp_async_commit();
         __builtin_amdgcn_sched_barrier(0);
     } else {
@@ -106,30 +107,32 @@ __device__ __forceinline__ void step(float32x4* c, Fragments* f, const bfloat16_
     __builtin_amdgcn_s_barrier();
 }
 
-template <int Slot>
+template <int K, int Lda, int Slot>
 __device__ __forceinline__ void preload(Panel a, Panel b) {
-    load<Slot, 0>(a, Slot);
-    load<Slot, 1>(a, Slot);
-    load<Slot, 0>(b, Slot);
-    load<Slot, 1>(b, Slot);
+    load<Slot, 0, Lda>(a, Slot);
+    load<Slot, 1, Lda>(a, Slot);
+    load<Slot, 0, K>(b, Slot);
+    load<Slot, 1, K>(b, Slot);
     tl::cp_async_commit();
 }
-}
 
-extern "C" __global__ void __launch_bounds__(512) minimax_h3_qkv(
+template <int N, int K, int Lda = K>
+__device__ __forceinline__ void gemm(
     const bfloat16_t* __restrict__ x, const bfloat16_t* __restrict__ w,
     bfloat16_t* __restrict__ y, int rows) {
+    static_assert(N % Tile == 0 && K % (2 * BlockK) == 0 && Lda >= K);
+    constexpr int Stages = K / BlockK;
     extern __shared__ __align__(1024) bfloat16_t lds[];
     const dim3 tile = tl::rasterization2DRow<5>();
     int tid = threadIdx.x;
     unsigned wave = __builtin_amdgcn_readfirstlane(unsigned(tid)) >> 6;
     unsigned base = wave * 1024u | ((wave & 1u) << 17);
-    Panel a{tl::make_wave_buffer_resource<13>(x, 0xfffffffcu), int(tile.y), rows, base};
-    Panel b{tl::make_wave_buffer_resource<13>(w, 0xfffffffcu), int(tile.x), N, base + 2 * StageBytes};
+    Panel a{tl::make_wave_buffer_resource<BufferStrideBits>(x, 0xfffffffcu), int(tile.y), rows, base};
+    Panel b{tl::make_wave_buffer_resource<BufferStrideBits>(w, 0xfffffffcu), int(tile.x), N, base + 2 * StageBytes};
     float32x4 c[32] = {};
     Fragments f[2];
-    preload<0>(a, b);
-    preload<1>(a, b);
+    preload<K, Lda, 0>(a, b);
+    preload<K, Lda, 1>(a, b);
     __builtin_amdgcn_s_waitcnt(WaitFourLoads);
     __builtin_amdgcn_s_barrier();
     read_pair<0, 0>(f[0], lds);
@@ -141,10 +144,10 @@ extern "C" __global__ void __launch_bounds__(512) minimax_h3_qkv(
     __builtin_amdgcn_s_waitcnt(WaitLds);
     __builtin_amdgcn_s_barrier();
     for (int k = 2; k < Stages; k += 2) {
-        step<0>(c, f, lds, a, b, k);
-        step<1>(c, f, lds, a, b, k + 1);
+        step<K, Lda, 0>(c, f, lds, a, b, k);
+        step<K, Lda, 1>(c, f, lds, a, b, k + 1);
     }
-    step<0, true>(c, f, lds, a, b, 0);
+    step<K, Lda, 0, true>(c, f, lds, a, b, 0);
     mma<0, 64>(c, f[1]);
 
     #pragma unroll
@@ -156,4 +159,25 @@ extern "C" __global__ void __launch_bounds__(512) minimax_h3_qkv(
         tl::hcu_buffer_store<unsigned short, 1, true>(
             value, reinterpret_cast<unsigned short*>(y), row * N + col, group < (rows >> 4), rows * N);
     }
+}
+}
+
+extern "C" __global__ void __launch_bounds__(512) minimax_h3_qkv(
+    const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
+    gemm<10752, 5376>(x, w, y, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(512) minimax_h3_fc1(
+    const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
+    gemm<14336, 5376>(x, w, y, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(512) minimax_h3_fc2(
+    const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
+    gemm<5376, 7168>(x, w, y, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(512) minimax_h3_fc2_strided(
+    const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
+    gemm<5376, 7168, 14336>(x, w, y, rows);
 }

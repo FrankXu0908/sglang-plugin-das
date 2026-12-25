@@ -15,6 +15,7 @@ import torch
 from hcu_sglang.utils.detection import get_gcn_arch
 
 
+_SHAPES = {"qkv": (10752, 5376), "fc1": (14336, 5376), "fc2": (5376, 7168)}
 _FLAGS = (
     "-O3", "-c", "--offload-arch=gfx936", "--genco", "--no-gpu-bundle-output", "-std=c++17",
     "-mllvm=-enable-latency-hack=true",
@@ -36,15 +37,15 @@ def _build():
         raise FileNotFoundError("aicc and TileLang HCU headers are required")
     include = Path(spec.origin).parent / "src"
     headers = include / "tl_templates/hcu"
-    source = Path(__file__).with_name("csrc") / "minimax_h3_qkv.hip"
+    source = Path(__file__).with_name("csrc") / "minimax_h3_gemm.hip"
     version = subprocess.check_output([compiler, "--version"], stderr=subprocess.STDOUT, timeout=10)
     digest = hashlib.sha256(source.read_bytes())
     digest.update(repr((compiler, version, torch.version.hip, _FLAGS)).encode())
     for header in sorted(headers.rglob("*.h")):
         digest.update(header.read_bytes())
     cache = Path(os.environ.get("TORCH_EXTENSIONS_DIR", Path.home() / ".cache/hcu_sglang"))
-    directory = cache / "minimax_h3_qkv" / digest.hexdigest()
-    binary = directory / "qkv.hsaco"
+    directory = cache / "minimax_h3_gemm" / digest.hexdigest()
+    binary = directory / "gemm.hsaco"
     if not binary.is_file():
         directory.mkdir(parents=True, exist_ok=True)
         with (directory / "build.lock").open("a") as lock:
@@ -59,21 +60,26 @@ def _build():
 
 
 @lru_cache(maxsize=None)
-def _load_kernel(device_index):
+def _load_kernels(device_index):
     try:
         binary = _build()
         hip = ctypes.CDLL("libamdhip64.so")
-        module, kernel = ctypes.c_void_p(), ctypes.c_void_p()
+        module = ctypes.c_void_p()
         status = hip.hipModuleLoad(ctypes.byref(module), os.fsencode(binary))
         if status:
             raise OSError(f"hipModuleLoad returned {status}")
-        status = hip.hipModuleGetFunction(ctypes.byref(kernel), module, b"minimax_h3_qkv")
-        if status:
-            hip.hipModuleUnload(module)
-            raise OSError(f"hipModuleGetFunction returned {status}")
-        return hip, module, kernel
+        kernels = {}
+        for name in (*_SHAPES, "fc2_strided"):
+            kernel = ctypes.c_void_p()
+            symbol = f"minimax_h3_{name}".encode()
+            status = hip.hipModuleGetFunction(ctypes.byref(kernel), module, symbol)
+            if status:
+                hip.hipModuleUnload(module)
+                raise OSError(f"hipModuleGetFunction({name}) returned {status}")
+            kernels[name] = kernel
+        return hip, module, kernels
     except (OSError, subprocess.SubprocessError, AttributeError, ImportError, ValueError) as error:
-        logging.getLogger(__name__).warning("MiniMax H3 QKV GEMM unavailable on %s: %s", device_index, error)
+        logging.getLogger(__name__).warning("MiniMax H3 BF16 GEMM unavailable on %s: %s", device_index, error)
         return None
 
 
@@ -82,7 +88,11 @@ def _supported_device(index):
     return get_gcn_arch(index).partition(":")[0] == "gfx936"
 
 
-def try_qkv(x, weight, bias):
+def try_gemm(projection, x, weight, bias):
+    shape = _SHAPES.get(projection)
+    if shape is None:
+        return None
+    n, k = shape
     if (
         bias is not None
         or torch.is_grad_enabled()
@@ -90,34 +100,37 @@ def try_qkv(x, weight, bias):
         or x.ndim != 2
         or not 1024 <= x.shape[0] <= 32768
         or x.shape[0] % 16
-        or x.shape[1] != 5376
-        or weight.shape != (10752, 5376)
+        or x.shape[1] != k
+        or weight.shape != shape
         or x.dtype != torch.bfloat16
         or weight.dtype != torch.bfloat16
         or not x.is_cuda
         or x.device != weight.device
-        or not x.is_contiguous()
         or not weight.is_contiguous()
         or not _supported_device(x.device.index)
         or (x.data_ptr() | weight.data_ptr()) & 15
     ):
         return None
+    if not x.is_contiguous():
+        if projection != "fc2" or x.stride() != (2 * k, 1):
+            return None
+        projection = "fc2_strided"
     with torch.cuda.device(x.device):
         if torch.cuda.is_current_stream_capturing():
             return None
-        loaded = _load_kernel(x.device.index)
+        loaded = _load_kernels(x.device.index)
         if loaded is None:
             return None
-        hip, module, kernel = loaded
+        hip, module, kernels = loaded
         rows = x.shape[0]
-        out = x.new_empty((rows, 10752))
+        out = x.new_empty((rows, n))
         ptr = ctypes.c_void_p
         args = (ptr(x.data_ptr()), ptr(weight.data_ptr()), ptr(out.data_ptr()), ctypes.c_int(rows))
         argv = (ptr * len(args))(*map(ctypes.addressof, args))
         stream = ptr(torch.cuda.current_stream(x.device).cuda_stream)
         status = hip.hipModuleLaunchKernel(
-            kernel, 42, (rows + 255) // 256, 1, 512, 1, 1, 65536, stream, argv, None
+            kernels[projection], n // 256, (rows + 255) // 256, 1, 512, 1, 1, 65536, stream, argv, None
         )
         if status:
-            raise RuntimeError(f"MiniMax H3 QKV GEMM launch failed with HIP error {status}")
+            raise RuntimeError(f"MiniMax H3 {projection} GEMM launch failed with HIP error {status}")
         return out
