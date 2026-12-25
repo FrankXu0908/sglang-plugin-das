@@ -107,6 +107,7 @@
     "sglang.multimodal_gen.runtime.layers.attention.layer.USPAttention._forward_with_replicated_kv_prefix_split",
     "sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.__init__",
     "sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.forward",
+    "sglang.multimodal_gen.runtime.layers.linear.UnquantizedLinearMethod.apply",
     "sglang.multimodal_gen.runtime.layers.quantization.fp8.Fp8LinearMethod.apply",
     "sglang.multimodal_gen.runtime.layers.quantization.fp8.requantize_with_max_scale",
     "sglang.multimodal_gen.runtime.layers.quantization.fp8.Fp8LinearMethod.process_weights_after_loading",

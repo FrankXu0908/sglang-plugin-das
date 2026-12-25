@@ -8121,6 +8121,23 @@ Draft 捕图。算术 9/9、并发数列 16/16。8 条长文检索在上限 1024
 - 在 SGLang 1.0.0 容器中，Plugin L0 通过；禁用设备的 CP strategy 准入用例 11/11 通过，上游 `test_glm53_serve_defaults.py` 为 15 passed、1 skipped、30 subtests passed，覆盖同文件 DeepEP auto 准入的相关门控。Adapter L0 和池接口 5/5 也通过。L0 必须从 checkout overlay 读取 Adapter catalog；若读取容器中旧安装包会错误报告四个“未知算子”及 tier matrix 过期，这不是本次 M3 差异。
 - 这次 nmz26 的八张卡均被其他任务占用，未启动 rebase 后的 P/D 服务。隐藏全部 HCU 后尝试执行 Plugin 的完整 M3 定向集，得到 20 passed、2 skipped、6 failed：两项 Hook 注册断言因 `is_hcu()` 为假而未安装 Hook，四项 FA3 参数用例因容器的 `flash_attn` 仅在设备可见时导出 `flash_attn_varlen_func` 而失败。该隐藏设备运行不能作为 HCU 路径验收；后续需在有空闲卡时补齐 Plugin GPU 定向用例和新组合的八卡 P/D 服务。此前 2026-12-23 的 7/7 结果只归属于当时的上游基线，不冒充本次 rebase 后实测。
 
+## 2026-12-25 MiniMax-H3 BF16 OutProj 的 hipBLASLt 路径
+
+在 SGLang 1.0.0 的 HCU Diffusion 插件中，`MiniMaxH3DiTModel.post_load_weights` 只标记主干 Block 的 `attn.out_proj`。在 `UnquantizedLinearMethod.apply` 中检查标记及形状。gfx936 的连续 BF16 输入 `[27312, 3584]` 和权重 `[5376, 3584]` 使用 hipBLASLt 零工作区 GEMM，FP32 累加，BF16 输出。原有 RowParallelLinear 负责 TP 归约。设置 `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_OUTPROJ_HIPBLASLT=0` 并重新加载模型可关闭该路径。
+
+- `multimodal_gen/minimax_h3_outproj.py` 和 `multimodal_gen/csrc/minimax_h3_outproj.cpp` 负责派发和原生调用。包内提供 C++ 源码，按源码、SDK 头文件和共享库哈希缓存编译产物。缓存命中时直接读取，首次编译通过文件锁和原子替换发布。当前 HIP stream 上执行，未匹配形状、带 bias、梯度、编译、图捕获或缺少候选时回退到原调用。同步更新包数据、注册目标、注册测试和算子测试。
+- 实测环境为 DTK 26.10、Python 3.12、PyTorch 2.13、SGLang 1.0.0、adapter-das `7368595` 和 plugin 基线 `f7bd84e`，8 张 gfx936，TP=2、SP=4、Ulysses=4。未启用 H3 Linear FA。L0、12 项 Diffusion 注册测试和 3 项 OutProj 测试通过。两份 TP 权重分片的单卡对照与 PyTorch hipBLASLt 逐位一致。3 步独立 trace 中各卡 150 次命中 `MT256x256x64`。该 trace 使用优化缓存命中逻辑前的版本，首次加载包含共享文件锁等待。
+- 相同 15 秒 t2va 请求，1344×768、24 fps、362 帧、131 文本 token、总长 109,248，种子 42，50 步，关闭 profiler，两个版本各运行一次。去噪阶段从 554.08 秒降至 530.47 秒，节省 23.61 秒（4.26%）。端到端从 573.49 秒降至 548.73 秒，节省 24.76 秒（4.32%）。两条视频均有音轨，逐帧解码比较的平均 SSIM 为 0.80858，输出存在差异。
+- 对照覆盖单请求 BF16 推理。未验证图重放、其他架构、并发和完整视频质量数据集。
+
+## 2026-12-25 MiniMax-H3 OutProj 支持动态行数
+
+沿用 H3 主干 BF16 OutProj 的 `UnquantizedLinearMethod.apply` 入口和原有开关。Python 以每卡 `M >= 27200`、`N=5376`、`K=3584` 判断是否进入 hipBLASLt。原生接口接收实际行数，按线程、设备和行数缓存矩阵描述符及零工作区方案，每个设备最多保留 16 种行数。未命中时沿用原调用。
+
+- gfx936、DTK 26.10、TP=2、SP=4。两张卡复测时，rocBLAS 在 `M=27187` 切换到 `128×128×32`。H3 按 64 个总 token 对齐，故首个慢点为 `M=27200`，总长 108800。
+- 对第 0 层 TP rank 0 BF16 权重及随机输入，按 16 行步长从 27200 到 32768 的 349 个形状全部命中，输出均与 PyTorch hipBLASLt 逐位一致。交替使用多个行数后再次调用 27200，通过形状和精度检查。`M=27200` 的单次耗时从 13.12 ms 降至 3.33 ms，`M=27296` 从 13.23 ms 降至 3.33 ms。各点为 7 轮、每轮 3 次调用的 GPU 事件耗时中位数。
+- 8 卡服务用 15 秒、1344×768、362 帧和 87 个文本 token 的请求验证，补齐后总长 109184，每卡 27296 行。采集其中一个去噪步，按 CPU launch 与 GPU 事件关联，各卡 50 次命中，平均约 3.30 ms。视频和音轨生成成功。
+- 通过 L0 和 3 项 OutProj 测试。未测更长序列、图重放和并发。
 ## 2026-12-24 DeepSeek V4 MegaMoE 启动预分配
 
 将 DeepSeek V4 Pro 的本地部署从 Plugin `f81ea10f` 加旧启动修复对齐至 `release/sglang_v1.0.0` 的 `a4288e069c02f823130ad748c13d5b2f31c0bea1`，同时使用 Adapter `b6c8735e7eee02eca20bf8eb4afae1408c79a63b`。旧分支和完整 Git bundle 保留。旧八项启动修复中，CP 参数校验、EPLB padding、模型方法接收者、HashTopK、Indexer 参数、SWA slot 和 DP shutdown 协议均采用本次上游对应实现；不把旧补丁整包重放到新版。当前 SGLang 的 DPShutdownVote 及 13 列 metadata 使用原生路径，Plugin 旧 CP 同步分支不注册。

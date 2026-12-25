@@ -59,7 +59,22 @@ def after_dit_init(result, model, config, hf_config, quant_config=None, *args, *
 def after_post_load_weights(result: Any, model: Any) -> Any:
     if is_hcu():
         model._resolve_attention_backend_once()
+        from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
+
+        if get_bool_env_var("SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_OUTPROJ_HIPBLASLT", "true"):
+            for block in model.blocks:
+                block.attn.out_proj._hcu_minimax_h3_outproj = True
     return result
+
+
+def around_unquantized_linear_apply(original, method, layer, x, bias=None):
+    if getattr(layer, "_hcu_minimax_h3_outproj", False):
+        from hcu_sglang.multimodal_gen.minimax_h3_outproj import try_outproj
+
+        output = try_outproj(x, layer.weight, bias)
+        if output is not None:
+            return output
+    return original(method, layer, x, bias)
 
 
 def after_video_request_extra_fields(
@@ -114,6 +129,11 @@ def register_hooks(registry=None) -> None:
 
     from hcu_sglang.multimodal_gen import minimax_h3_vae
 
+    HookRegistry.register(
+        "sglang.multimodal_gen.runtime.layers.linear.UnquantizedLinearMethod.apply",
+        around_unquantized_linear_apply,
+        HookType.AROUND,
+    )
     HookRegistry.register(
         "sglang.multimodal_gen.configs.sample.minimax_h3."
         "MiniMaxH3SamplingParams.video_request_extra_fields",
