@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextvars import ContextVar
 from typing import Optional, Union
 
 import torch
@@ -11,7 +12,7 @@ import torch
 from hcu_sglang.utils.detection import is_hcu, is_hcu_native_fp8_supported
 
 
-def _note_fa(kind: str) -> None:
+def _note_fa(kind: str, **metadata) -> None:
     path = os.environ.get("HCU_ATTN_TRACE")
     if not path:
         return
@@ -20,7 +21,7 @@ def _note_fa(kind: str) -> None:
     counts[kind] = n
     if n != 1 and n % 200 != 0:
         return
-    line = json.dumps({"pid": os.getpid(), "kind": kind, "n": n}, ensure_ascii=False) + "\n"
+    line = json.dumps({"pid": os.getpid(), "kind": kind, "n": n, **metadata}, ensure_ascii=False) + "\n"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     try:
         os.write(fd, line.encode())
@@ -47,6 +48,7 @@ def is_native_fp8(dtype: torch.dtype) -> bool:
 
 
 _current_max_seq_len_k: Optional[int] = None
+_varlen_scalar_descales = ContextVar("hcu_fa_varlen_scalar_descales", default=None)
 
 
 def _set_current_max_seq_len_k(value: Optional[int]) -> Optional[int]:
@@ -200,6 +202,25 @@ def flash_attn_with_kvcache(
                 batch + 1, dtype=cu_seqlens_q.dtype, device=cu_seqlens_q.device
             ) * max_seqlen_q
         _note_fa("fa_varlen_" + kv_layout)
+        scalar_descales = _varlen_scalar_descales.get()
+        if scalar_descales is not None:
+            if (
+                q.dtype != torch.float8_e4m3fn
+                or k_cache.dtype != q.dtype
+                or v_cache.dtype != q.dtype
+            ):
+                raise RuntimeError("MiniMax-M3 scalar descales require E4M3 Q/K/V")
+            k_scalar, v_scalar = scalar_descales
+            softmax_scale = (
+                q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
+            ) * k_scalar
+            q_descale = k_descale = v_descale = None
+            _note_fa(
+                "fa_varlen_m3_scalar_descales",
+                q_shape=tuple(q.shape),
+                max_seqlen_q=max_seqlen_q,
+                page_size=page_size,
+            )
         result = hcu_flash_attn_varlen_func(
             q=q,
             k=k_cache,
@@ -219,9 +240,15 @@ def flash_attn_with_kvcache(
             k_descale=k_descale,
             v_descale=v_descale,
             layout=kv_layout,
+            return_softmax_lse=return_softmax_lse,
         )
         if pad_query:
             result = result.unflatten(0, (batch, max_seqlen_q))[:, 1:].flatten(0, 1).contiguous()
+        if scalar_descales is not None and v_scalar != 1.0:
+            if return_softmax_lse:
+                result = (result[0] * v_scalar, *result[1:])
+            else:
+                result = result * v_scalar
         return _apply_out(result, out, return_softmax_lse)
 
     q_4d = q

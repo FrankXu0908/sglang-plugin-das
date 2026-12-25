@@ -691,6 +691,8 @@ class MLPSyncBatchInfo(_NATIVE_INFO[0]):
                 int(self.can_run_draft_cuda_graph),
                 int(self.is_health_check),
                 self.attention_pairs,
+                int(self.is_shutting_down),
+                self.drain_state,
                 self.cp_num_tokens,
             ],
             device=device,
@@ -711,6 +713,8 @@ class MLPSyncBatchInfo(_NATIVE_INFO[0]):
                 1,  # can_run_draft_cuda_graph
                 0,  # is_health_check
                 0,  # attention_pairs
+                0,  # is_shutting_down
+                N.DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # cp_num_tokens
             ],
             device=device,
@@ -725,6 +729,7 @@ class MLPSyncBatchInfo(_NATIVE_INFO[0]):
         self.global_attention_pairs = [self.attention_pairs]
         self.global_cp_num_tokens = [self.cp_num_tokens]
         self.any_health_check = self.is_health_check
+        self.any_shutting_down = self.is_shutting_down
         if N._ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = N.DPCooperationInfo.create(
                 self.tp0_info_cpu[:, 5].tolist()
@@ -794,7 +799,7 @@ class MLPSyncBatchInfo(_NATIVE_INFO[0]):
         self.tp0_info_cpu = tp0_info_cpu
         self.global_num_tokens = tp0_info_cpu[:, 0].tolist()
         self.global_num_tokens_for_logprob = tp0_info_cpu[:, 1].tolist()
-        self.global_cp_num_tokens = tp0_info_cpu[:, 11].tolist()
+        self.global_cp_num_tokens = tp0_info_cpu[:, 13].tolist()
         if self.cp_size > 1:
             from hcu_sglang.cp_token_counts import normalize_dp_cp_token_counts
 
@@ -808,6 +813,7 @@ class MLPSyncBatchInfo(_NATIVE_INFO[0]):
         self.can_run_draft_cuda_graph = bool(tp0_info_cpu[:, 8].min())
         self.any_health_check = bool(tp0_info_cpu[:, 9].max())
         self.global_attention_pairs = tp0_info_cpu[:, 10].tolist()
+        self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
         self.sync_wait_seconds = N.time.perf_counter() - sync_start
         if N._ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = N.DPCooperationInfo.create(
@@ -949,6 +955,8 @@ def prepare_mlp_sync_batch_raw(
     draft_require_mlp_tp_gather: Optional[bool] = None,
     dwdp: bool = False,
     sync_wait_carry: Optional[DPSyncWaitCarry] = None,
+    shutdown_vote=None,
+    drain_column=None,
 ):
     parallel = N.get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -1085,6 +1093,8 @@ def prepare_mlp_sync_batch_raw(
         # Gathered unconditionally like the other columns, so a per-process
         # metrics flag cannot make ranks disagree on what the tensor holds.
         attention_pairs=N._local_attention_pairs(local_batch),
+        is_shutting_down=shutdown_vote is not None and shutdown_vote.local,
+        drain_state=drain_column.local if drain_column is not None else 0,
     )
 
     if num_dp_ranks == 1:
@@ -1097,6 +1107,10 @@ def prepare_mlp_sync_batch_raw(
         )
 
     metadata_ready = mlp_sync_info.tp0_info_cpu is not None
+    if shutdown_vote is not None and metadata_ready:
+        shutdown_vote.any = mlp_sync_info.any_shutting_down
+    if drain_column is not None and metadata_ready:
+        drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(

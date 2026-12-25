@@ -96,6 +96,7 @@ def _register() -> None:
     from hcu_sglang.models import hunyuan_v4 as hunyuan_v4_hooks
     from hcu_sglang.models import glm4_moe
     from hcu_sglang.models import minimax_m2
+    from hcu_sglang.models import minimax_m3_kv_scales
     from hcu_sglang.models import utils as model_utils
     from hcu_sglang.models.deepseek import register_hooks as register_deepseek
     from hcu_sglang.models.qwen import qwen2, qwen3, qwen3_5, qwen3_moe, silu_int8
@@ -214,6 +215,9 @@ def _register() -> None:
     alignment.register_hooks()
     from hcu_sglang.utils.detection import is_hcu
     if is_hcu():
+        from hcu_sglang.layers.attention import minimax_m31_cp
+
+        minimax_m31_cp.register_cp_attention_hook()
         from hcu_sglang.layers.moe import deepep_current, deepep_fp8
         from sglang.srt.environ import envs
 
@@ -260,6 +264,7 @@ def _register() -> None:
     hunyuan_v4_hooks.register_hooks()
     glm4_moe.register_hooks()
     minimax_m2.register_hooks()
+    minimax_m3_kv_scales.register_hooks()
     from hcu_sglang.multimodal_gen import register_legacy
 
     register_legacy()

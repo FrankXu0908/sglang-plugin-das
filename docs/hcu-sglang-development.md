@@ -98,6 +98,8 @@
 
 - [2026-12-23 GLM-5.2 INT4 AITER DeepEP 捕图修复](#2026-12-23-glm-52-int4-aiter-deepep-捕图修复)
 
+- [2026-12-25 MiniMax-M3 PR 基线核对与复验边界](#2026-12-25-minimax-m3-pr-基线核对与复验边界)
+
 - [2026-12-24 DeepSeek V4 NextN 草稿图捕获](#2026-12-24-deepseek-v4-nextn-草稿图捕获)
 
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
@@ -8054,3 +8056,65 @@ EP1、内置 TP MoE、FP8 KV、DSpark 7+1 和 32K 上下文复验。
 先复现未绑定模块的异常，再用本分支插件验证，八个 rank 完成 Target Verify 和
 Draft 捕图。算术 9/9、并发数列 16/16。8 条长文检索在上限 1024 时有一条因长度
 截断，改为 4096 后同组复测 8/8。未做全量精度、性能或其他硬件与量化组合的验收。
+
+## 2026-12-17 MiniMax-M3 FP8 EPLB 适配
+
+- 基线：SGLang 1.0.0 容器 `sglang_1.0.0_ycy_minimaxm3`、Adapter `2def0b26`、Plugin `f81ea10f`，8×BW1100(96G)。原 Cookbook 的 P 脚本删除已废弃的 `SGLANG_ENABLE_CP_V2`，D 脚本将 `--dp-size 8 --enable-dp-attention` 替换为 `--attn-dp-size 8`；其余服务参数沿用原配置。
+- P 首次使用上游源码覆盖启动，在 EPLB 映射初始化时因 SGLang 1.0.0 删除 `_logical_to_all_physical_raw` 而失败。该私有函数原本只从映射行提取非 `-1` 的物理专家 ID；插件改为在本地完成相同提取，避免依赖该上游私有函数。Adapter 未修改。
+- EPLB 修复后，P 进入模型构造，又因替换版 `DeepEPDispatcher.__init__` 未接收上游新增的 `runner_backend` 而失败。对齐上游构造函数：接收并传入内部 dispatcher 基类，保留该属性；未改变现有 DeepEP 算法。
+- 权重加载完成后，decode graph 预热通过 `HybridAttentionBackend.forward` 用关键字 `q/k/v/layer/forward_batch` 调用基类；旧 `around_forward` 固定要求位置参数而失败。改为按位置或关键字读取空闲 rank 所需的 `q/layer/forward_batch`，原调用参数原样透传，避免影响非空闲路径。
+- 后续图捕获在 `DeepEPMoE.run_moe_core` 遇到上游 `forward_deepgemm_masked is deprecated` 断言。插件旧 grouped DeepGEMM 路径排除了带 `gemm1_alpha` 的模型；M3 需要 alpha=1.702、clamp=7.0 的 SwiGLU-OAI。实际层构造探针显示量化外层为 `CompressedTensorsFusedMoEMethod`，Channel FP8 scheme 保存在 `layer.scheme`，首层号为 3。
+- 尝试让这类层使用上游 Triton runner，图捕获又因 DeepEP 的 `DeepEPLLDispatchOutput` 没有标准 dispatch 所需的 `topk_output` 而失败。因此恢复 P/D 脚本的 `--moe-runner-backend deep_gemm`，保留现有 DeepEP grouped GEMM，并在激活阶段为带 alpha 的模型调用 SGLang SwiGLU-OAI split kernel 后执行逐 token FP8 量化。masked 路径先清零未被 GEMM 写入的 padding 行。无 alpha 的已有路径保持原融合激活。
+- 新路径完成全部三个 decode graph shape 后，调度循环因上游新增 `shutdown_vote`、`drain_column` 参数而失败。同步扩展插件的 MLP sync 行布局：保留上游的关闭投票第 11 列、drain 第 12 列，插件 CP token 计数移至第 13 列；更新 local/fallback/gather/finalize 和结果回写，避免只吞参数而丢失关闭或 drain 语义。
+- P 随后 ready，`/health` 为 200，但原始生成和 chat 各一条都出现乱码/重复字符并以长度上限结束，不能认定模型正确。模型目录的 `kv-cache-scales.safetensors` 有 60 层独立 K/V scale 共 120 个，实际值并非 1.0；SGLang 日志明确警告未加载并回退为 1.0。P/D 脚本显式传 `--quantization-param-path`，插件仅给缺少该方法的 MiniMax-M3 causal/VL 模型类补 scale 加载方法，严格检查文件 key、正数/有限性和层数。实际生成复验待做。
+- 首轮 scale 加载因 `k_scale/v_scale` 是已注册 `Parameter`，不能替换为 float 而失败。改为原位写入 Parameter 并同步 `k_scale_float/v_scale_float`；60 层模拟层与真实校准文件的定向加载检查通过。实际服务复验待做。
+- P 复验中 8/8 worker 均记录了校准 scale 加载、没有默认 1.0 警告，服务 ready 且 `/health` 200；但同一条 1+1 chat 仍是乱码/重复字符、`finish_reason=length`，因此功能验收失败。已停止 P 并释放 8 卡，转 D 脚本隔离共用与 P 专有路径。P 的根因仍待定位。
+- D 首次加载草稿模型时，SGLang 1.0.0 的 `load_kv_cache_scales` 使用目标模型的 FP8 KV dtype 和全局校准文件，误将目标校准文件传给 BF16 KV 的 `LlamaForCausalLMEagle3` 草稿模型。新增 around hook：仅当模型配置为该 EAGLE3 草稿、草稿 KV 参数为 BF16 时跳过 scale 加载；目标模型仍按原流程加载。容器 Python 3.12 语法检查通过。真实 D 重启中目标与草稿各 8 个 worker 均完成加载，target/draft graph 捕获通过；启动预热完成后 `/health` 为 200。温度 0 的三条 chat 请求分别回答 `2`、`12`、`Blue`，均以 `stop` 结束。测试后向主进程发送 SIGINT 释放 8 卡。
+- 阶段验证：D 启动、健康检查与三条实际生成通过；原 FA3 P 虽启动、健康检查通过，但实际生成异常。后续 P 对照试验与当前可用配置见下。尚未验证性能或 PD 组合。
+- P 定位试验 1：临时脚本把 CP 从 8 改为 1，并关闭 `--enable-prefill-cp` 与 query-sharded CP，其余 P 关键配置（FA3、FlashMLA、DeepEP、FP8）保留。8 卡加载、图捕获、启动预热完成，`/health` 200，但同一条 1+1 chat 输出乱码并以 `length` 结束。因此异常并非仅由 CP 开关引起；该试验不能证明 FA3、FlashMLA 或专家路径正确。试验脚本为仓外诊断文件，不是正式部署配置。
+- P 定位试验 2：沿用无 CP 脚本，另将 prefill 注意力改为 Triton，并关闭两个 gfx938 FlashMLA 优化开关；其余 FP8/DeepEP 配置沿用。服务 ready、`/health` 200，1+1 和 3×4 分别回答 `2`、`12`，均以 `stop` 结束。说明这组 P 的权重和专家路径至少可完成短请求，问题落在试验 1 与 2 之间的 FA3/FlashMLA 路径；尚不能区分两者。
+- P 定位试验 3：沿用无 CP 与 FA3 配置，仅关闭两个 gfx938 FlashMLA 优化开关。服务 ready、`/health` 200，但 1+1 仍输出乱码并以 `length` 结束。与试验 2 对照，当前 FA3 prefill 路径是主要嫌疑；FlashMLA 开关单独关闭不足以修复。尚需确认 CP8+Triton 能否工作，以及 FA3 路径的具体数值偏差。
+- P 定位试验 4：保留原 CP8、FP8、DeepEP、EPLB、图和其余参数，只把 `--prefill-attention-backend fa3` 改成 `triton`。服务 ready、`/health` 200，三条短 chat 分别回答 `2`、`12`、`Blue` 且 `finish_reason=stop`；一条 6591-token 长请求回答 `12` 且正常结束，日志记录新 prefill token 6463，覆盖脚本设定的 4096-token CP 门槛。正式 P 脚本已做同一行修改，与通过测试的诊断脚本逐字节相同，`bash -n` 通过。此变更可能影响 P 的吞吐/TTFT，尚未跑性能基准；FA3 的数值根因也未定位。
+
+### 2026-12-18 MiniMax-M3 FA3 FP8 varlen 缩放诊断
+
+- 同一 nmz26 / 1.0.0 容器、同一 dirty 基线继续排查。实际 FlashAttention 为 `2.8.4+dtk2610.torch2130.2612151946.gc4d69b`；`libflash_attention.so` SHA256 为 `6570678e6554a0755529f36cb17800e61ef528baa29f1cf2dcfabb48f3985658`。旧 0.5.22 容器当前的该库哈希相同，不能据此声称是本轮升级了 wheel 导致回归。
+- 算子级复现使用实际 wheel 的 paged / contiguous varlen 入口、E4M3 Q/K/V、head dim 128、8 Q heads / 1 KV head。只改变非 1 的 K/V descale，输出完全不变；常量 V=64、V descale=1/64 时仍输出约 64，预期为 1。BF16 分页对拍误差约 7e-5 RMS；FP8 page64 / page128 均失败，不能归因为 page128 本身。使用已量化输入构建独立 FP32 oracle，新增 GPU 回归修复前 relative RMS=627.3459，门槛为 0.02。
+- 在现有 HCU FA 封装中针对 gfx938 MiniMax-M3 + FA3 + E4M3 KV 的静态逐层 scale 路径修正：从已加载的 `k_scale_float/v_scale_float` 传递请求局部 ContextVar；K scale 合入 native softmax scale，V scale 作用于 native 输出，同时不再向 native 重复传 descale。保留 FP8 Q/K/V 和原 native 内核，不把 KV 展开为 BF16。原位 cache、页表、窗口和因果配置不变；LSE 不乘 V scale，并补齐对 native 的 return_softmax_lse 传递。其他模型与 backend 保留原路径。
+- 静态 scale 缺失或非法时在改写任何上下文前报错；正常返回或异常退出都恢复上下文。回归覆盖模型/架构/FA 版本/缓存类型的准入、关闭路径、输出与 LSE、异常恢复及真实 GPU 数值。
+- 第一轮修复后随机输入与 FP32 oracle 的 relative RMS=0.0267858，未通过最初 0.02 的断言。保留该失败；另测原生 FP8 概率量化近似有相近量级偏差，不能把该残差归为已修复或直接放宽容差。回归拆开检查：随机输入与同输入、等价缩放的 native direct 必须逐值一致；另用二值 K/V、QK 差值为 ln(2) 的解析用例，保留原 0.02 / atol 0.003 的独立 FP32 检查。随机输入对 FP32 的误差继续单独报告，不作正式精度通过结论。
+- 诊断探针第一轮因 source patcher 的缩进规则而在加载后退出，没有取得模型数值证据。探针留在仓外，修正后先做生成代码语法预检。真实模型同输入对拍、修复后回归、原 CP8 FA3 服务与 D 回归仍待完成；尚无正式精度或性能结论。
+- 修复后的定向回归 21 项、12 个 subtest 通过。随机输入与 native direct 逐值一致；解析用例对独立 FP32 oracle 的 relative RMS=0.00192423。Dumper 诊断配置两次在模型构造时显存不足，本次暂改为环境变量控制的本地临时探针，正式复验前删除探针接线；该显存失败尚未归因，不能宣称修改 mem fraction 即可解决。
+- 临时探针服务完成原始错误复现和同进程启用缩放修正的对照：关闭修正时 1+1 乱码、length；启用修正并 flush cache 后，三个短问答、6591-token 长输入、重复长输入和两路并发共 7/7 正确且 stop，decode graph 保持开启。重复长输入命中 6528-token cache。实际 dense attention 为 Q `[198,64,128]`、4 KV heads、BSHD page128，K scale=0.02406529、V scale=0.006321498；同输入独立 FP32 对拍原输出 RMS=52.36217、修正后 RMS=0.00257023，参考 RMS=0.32874268，支持缩放失效归因。
+- 临时探针接线已从运行时代码删除；P 正式脚本恢复 `--prefill-attention-backend fa3`，正式无探针复验待做。Adapter、SGLang 源码和 native wheel 未修改。
+- 同次跟踪发现长输入实际 Q 仍为 `[6463,64,128]`，没有 CP 分片。`cp_token_counts.enable_cp_v2` 仍读取插件注册的默认 false 旧字段，而 SGLang 1.0 的 `REMOVED_ENVS` 已声明该开关删除、通用 prefill CP 只有 strategy 实现。先前仅超过 4096-token 不证明 CP 路径命中。CP 开关迁移及真实 CP8 复验待完成。
+- CP 准入回归按真实插件环境注册后，修复前 3 失败 / 3 通过；失败覆盖 HCU strategy 可用性和真实 CP batch 向 strategy 的分发。`cp_token_counts.enable_cp_v2` 改为 1.0 的通用平台规则，移除 HCU 对已删除环境变量的依赖；仍由 CP 配置、mode、strategy 和全局计数决定 batch 是否进入 CP，NPU/MUSA 平台限制保持。该修改限定在当前 1.0 release 工作树，尚未声称支持旧版宿主。正式 CP8 服务复验待做。
+- 无临时探针的 FA + CP 定向回归 27 项、12 个 subtest 通过。复验前已等待自有测试进程及显存完全释放。沿用可选 `HCU_ATTN_TRACE`，为新增 M3 缩放命中记录增加 Q shape、max query length 和 page size，均取 Python metadata，不读取 GPU tensor 或在 graph 中同步；用于区分配置 CP8 与实际分片调用。
+- 正式 CP8 首次实际进入上游 Zigzag materialize_full_kv，启动预热暴露 MiniMaxHybridAttnBackend 缺少 token_to_kv_pool；不是 FA3 数值回归。Adapter 的 prefill_cp 通过 post-import 为该类补缺失池访问委托，保留上游已有属性；具体契约和回归见 adapter-das 的 docs/minimax-m3-cp-pools.md。修复后的正式分布式服务验证待做，之前 7/7 仅属 CP 未实际激活时的 FA3 结果。
+- 池访问修复后，FA3 已实际处理 CP8 的本地 Q（预热各 rank 为 12/13 行）；随后 MiniMax 稀疏层普通缓存写入报 32 对 198 行不匹配。根因为完整 hcu 入口没有注册现有 MiniMax sparse CP Hook，该 Hook 只在独立 hcu_minimax_m31 入口且 HCU_PREFILL_CP=1 时注册。完整入口现为 HCU 注册相同窄 Hook，由运行时 is_cp_active 决定是否执行；不启用独立入口的其他候选优化，也不新增环境变量。补齐 1.0 的 out_quant 参数：非 CP 完整透传，CP 分段保留现有 BF16 输出合并，由输出投影继续量化，与上游 padding 禁融合输出量化的约定一致。
+- 初版入口测试漏调 load_plugins，缺注册断言不能作为有效 red 基线；原始服务 traceback 和完整入口源码证明缺接线，out_quant 修复前另有真实 TypeError。补齐公开 load_plugins 后，真实 HookRegistry/实际方法已包装断言、非 CP 参数透传及已有 CP 单测共 10 项、13 个 subtest 通过。新增真实后端 forward_extend 的严格全局行数存储检查，验证 gather→store 顺序与输出合并；仅 GPU kernel 以 CPU 张量替身隔离。完整服务复验待做。
+- 最终生产代码下 FA3/CP 开关回归再次 27 PASS、12 个 subtest，入口及实际后端行数测试 3 PASS；前次已有 CP 单测 8 项、13 个 subtest 通过。Adapter 池接口 5 项、CPU 算子 38 项及双仓 L0 通过。随后正式 P 重启在构造权重阶段 OOM：KFD/容器归属确认另一容器 zyq-glm53-tp8-gptq26 同时加载 GLM-5.3 INT4 八卡任务，各卡约占 52 GB。已退出本次 M3 失败进程和失效就绪客户端，没有停止其他任务。正式 FA3+CP8 的 7 项生成验证和最终代码下的 D 复验仍待资源释放；无新增 TPS/TTFT 或完整精度结论。
+
+### 2026-12-21 MiniMax-M3 P/D 服务复验
+
+- 环境：nmz26，容器 `sglang_1.0.0_ycy_minimaxm3`，SGLang 1.0.0；Adapter `release/sglang_v1.0.0` 的 `2def0b2` 加本地池代理修改，Plugin 同分支 `f81ea10` 加本地修改。两仓经 `release_1.0.0_m3/overlay` 加载。SGLang 源码及原生库未修改；运行时代码较上一节未再改动。
+- P：八卡空闲后执行 `serve_channel_fp8_prefill_v1.sh`。8/8 worker 完成目标权重和 KV scale 加载，Decode Graph 捕获通过，服务 ready。启动预热时 8 rank 均记录 `query-sharded Zigzag sparse prefill active`；FA3 trace 中每 rank 局部 Q 为 12/13 行、page128，确认 CP8 和缩放修复均被实际调用。7 项确定性 chat 检查（`2`、`12`、`Blue`、6591-token 长输入 `12`、重复长输入 `12`、并发 `8/24`）全部与预期完全一致，`finish_reason=stop`。长请求日志记录新 prefill token 6463；重复请求记录 cached token 6528。此前 32 对 198 行的稀疏写入错误未重现。
+- D：P 主进程 SIGINT 退出且八卡显存释放后执行 `serve_channel_fp8_decode_page128_v1.sh`。8/8 worker 的 FP8 目标模型和 BF16 EAGLE3 草稿模型完成加载，目标 verify 及草稿 decode/extend Graph 捕获通过；`/health` 为 200。使用同一组 7 项请求，答案均与预期完全一致且 `finish_reason=stop`。测试后向自有 D 主进程发送 SIGINT，确认相关进程退出。
+- 证据保存于工作区根目录 `diagnostics/fa3-20261221/`：`p-smoke.json`、`d-smoke.json`、`p-fa3-trace.jsonl`、`p-service.log`、`d-service.log`。两仓没有 commit/push。两次服务退出日志中的 `CancelledError`/`KeyboardInterrupt` 出现在主动 SIGINT 后，启动及请求期间未见同类 traceback。
+- 文档更新后以外置 `plugin-guide.html` 重建并通过 `--check`，Plugin L0 与双仓 `git diff --check` 通过。本节点主机和目标容器均未找到浏览器可执行文件，因此离线导览的实际浏览器渲染、交互与窄屏显示未检查。
+- 验证边界：这是所列请求的功能 smoke，不是完整模型精度或受控性能验收。P 运行期间 `wanghl_op_test` 容器在 7 号卡运行调优；D 运行期间同一容器又在 7 号卡运行基准任务。因此两套服务的单次耗时都不可用于 TPS/TTFT 对比。未测标准负载下 TPS、TTFT，也未进行 P/D 分离部署。
+
+### 2026-12-23 MiniMax-M3 上游同步与待复验范围
+
+- 在保留本地 M3 修改的前提下，将 Plugin 快进到 `release/sglang_v1.0.0@a4288e0`，对应 Adapter 快进到 `b6c8735`。两仓原始差异及未跟踪文件已备份于工作区 `diagnostics/upstream-sync-20261223/`。两仓仍通过同一 overlay 加载，容器和 SGLang 1.0.0 源码未更换。
+- 上游 `f6a16a3` 已实现与本地等价的 EPLB 映射行过滤，故去掉本地重复差异。DeepEP dispatcher 的 `runner_backend` 兼容也已在上游，最终不再保留本地改动。上游仍未提供 M3 KV scale 加载、EAGLE BF16 草稿隔离、FA3 E4M3 缩放补偿、M3 SwiGLU-OAI Channel FP8 及统一入口的稀疏 CP 注册，这些差异继续保留。
+- 上游 CP 准入增加了 GLM-5.3 与 HYV4 的模型特例；本地原先移除整个 HCU 准入门会扩大影响范围。合并后改为仅给 MiniMax-M3 文本/VL 模型的 Zigzag prefill CP 加特例，保留上游其他模型的准入和显式旧开关逻辑。上游 FA3 新增 BF16 page64 奇数 Q 行填充，和本地 M3 E4M3 scale 补偿合并在同一 varlen 出口；两个 dtype 条件互斥，填充后再应用 V scale。
+- 在目标容器完成 Adapter 池访问测试 5 项、Plugin M3/CP/EPLB 定向检查 30 passed、2 GPU skipped、8 subtests passed，GLM-5.3 CP 对齐检查 10 passed、126 subtests passed；双仓 L0 均通过。随后将 GPU 1 单独暴露给 FA3 缩放数值测试，全部 14 项通过，包括先前跳过的 2 项 GPU 用例。扩展回归中另有 `tests/runtime/deepep_current.py` 两项失败：上游测试替身缺少当前运行时读取的 `comm_experts`，相关运行时代码与测试均无本地差异；其余 27 项与 50 个子测试通过。八卡 P/D 服务仍待 nmz26 0 号卡被其他任务释放，旧版 7/7 不能作为本次上游组合的验收结果。
+- 增补 Channel FP8 MoE 回归时发现旧配置替身没有可选的 `gemm1_alpha` 属性；本地新分支将缺失值按 `None` 处理，保持无 alpha 的旧融合路径，相关 M3/DeepEP 测试随后 14/14 通过。另一个旧 `prefill_sync_cpu.py` 测试文件仍按已变化的宿主构造接口编写，其中 4 项失败；该文件无本地差异，不能据此宣称当前 M3 服务路径失败。
+
+### 2026-12-25 MiniMax-M3 PR 基线核对与复验边界
+
+- 2026-12-23，在 nmz26 的 `sglang_1.0.0_ycy_minimaxm3` 容器中，以 Adapter `b6c8735` 加 M3 池代理提交、Plugin `a4288e0` 加 M3 修复提交，通过同一工作区 overlay 分别启动八卡 P、D IFB 服务。两边的七条确定性请求均返回预期答案且 `finish_reason=stop`；包含 6192 prompt tokens 的长输入、重复输入和并发请求。P 的八个 rank 均记录 `query-sharded Zigzag sparse prefill active`；D 的八个 rank 均完成 target verify、draft decode、draft extend 三类 CUDA Graph 捕获。证据位于工作区 `diagnostics/upstream-sync-20261223/` 的 `p-smoke.json`、`d-smoke.json`、两份 service log 和 `run-status.json`。这次是功能 smoke，没有受控 TPS/TTFT 或完整精度结论。
+- 2026-12-25 再次获取上游：Adapter release 为 `00540f1`，Plugin release 为 `f7bd84e`。本 M3 提交重放到 Plugin 新基线时，唯一 Git 文本冲突是本开发记录末尾双方新增的历史段落；保留双方内容。`deepep_fp8.py` 自动合并了上游 DeepEP auto 准入调整和本地 M3 SwiGLU-OAI 激活，两个改动落在不同函数区域，未删减任一分支。Adapter 池代理重放到新基线没有冲突。
+- 在 SGLang 1.0.0 容器中，Plugin L0 通过；禁用设备的 CP strategy 准入用例 11/11 通过，上游 `test_glm53_serve_defaults.py` 为 15 passed、1 skipped、30 subtests passed，覆盖同文件 DeepEP auto 准入的相关门控。Adapter L0 和池接口 5/5 也通过。L0 必须从 checkout overlay 读取 Adapter catalog；若读取容器中旧安装包会错误报告四个“未知算子”及 tier matrix 过期，这不是本次 M3 差异。
+- 这次 nmz26 的八张卡均被其他任务占用，未启动 rebase 后的 P/D 服务。隐藏全部 HCU 后尝试执行 Plugin 的完整 M3 定向集，得到 20 passed、2 skipped、6 failed：两项 Hook 注册断言因 `is_hcu()` 为假而未安装 Hook，四项 FA3 参数用例因容器的 `flash_attn` 仅在设备可见时导出 `flash_attn_varlen_func` 而失败。该隐藏设备运行不能作为 HCU 路径验收；后续需在有空闲卡时补齐 Plugin GPU 定向用例和新组合的八卡 P/D 服务。此前 2026-12-23 的 7/7 结果只归属于当时的上游基线，不冒充本次 rebase 后实测。

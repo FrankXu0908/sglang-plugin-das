@@ -12,30 +12,19 @@ from hcu_sglang.utils.detection import is_hcu
 def around_forward(
     original: Callable[..., Any],
     backend: Any,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    layer: Any,
-    forward_batch: Any,
     *args,
     **kwargs,
 ) -> Any:
-    if is_hcu() and forward_batch.forward_mode.is_idle():
+    query = args[0] if args else kwargs.get("q", kwargs.get("query"))
+    layer = args[3] if len(args) > 3 else kwargs.get("layer")
+    forward_batch = args[4] if len(args) > 4 else kwargs.get("forward_batch")
+    if is_hcu() and forward_batch is not None and forward_batch.forward_mode.is_idle():
         return query.new_empty(
             query.shape[0],
             layer.tp_q_head_num * layer.v_head_dim,
             dtype=torch.bfloat16,
         )
-    return original(
-        backend,
-        query,
-        key,
-        value,
-        layer,
-        forward_batch,
-        *args,
-        **kwargs,
-    )
+    return original(backend, *args, **kwargs)
 
 
 def get_fused_kv_write_buffers(
