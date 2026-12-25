@@ -55,7 +55,7 @@ if ! "$PY" -c "import setuptools.build_meta" >/dev/null 2>&1; then
 fi
 
 mkdir -p "$ROOT/dist"
-BUILD="$ROOT"
+BUILD_VERSION="$VERSION"
 if [ "$USE_STAMP" = 1 ]; then
     # one stamp per build: <YYMMDDHHMM>.g<commit6>.sglang<version> (rendered as
     # hcu.<stamp>), no dtk/torch parts; pyproject.toml carries a static
@@ -63,19 +63,42 @@ if [ "$USE_STAMP" = 1 ]; then
     # tracked file
     DAS_BUILD_STAMP="${DAS_BUILD_STAMP:-$(date +%y%m%d%H%M).g$(git -C "$ROOT" rev-parse --short=6 HEAD)${SGLANG_PIN:+.sglang${SGLANG_PIN}}}"
     BUILD_VERSION="${VERSION%%+*}+hcu.${DAS_BUILD_STAMP}"
-    BUILD="$(mktemp -d)"
-    trap 'rm -rf "$BUILD"' EXIT
-    tar -C "$ROOT" \
-        --exclude=.git --exclude=build --exclude=dist \
-        --exclude='*.egg-info' --exclude=__pycache__ --exclude='*.pyc' \
-        -cf - . | tar -C "$BUILD" -xf -
-    sed -i "s/^version = \".*\"\$/version = \"${BUILD_VERSION}\"/" "$BUILD/pyproject.toml"
-    if ! grep -qxF "version = \"${BUILD_VERSION}\"" "$BUILD/pyproject.toml"; then
-        echo "build.sh: failed to stamp version in the build copy" >&2
-        exit 1
-    fi
+fi
+
+BUILD="$(mktemp -d)"
+trap 'rm -rf "$BUILD"' EXIT
+tar -C "$ROOT" \
+    --exclude=.git --exclude=build --exclude=dist --exclude='h3_bf16_ops.so' \
+    --exclude='*.egg-info' --exclude=__pycache__ --exclude='*.pyc' \
+    -cf - . | tar -C "$BUILD" -xf -
+sed -i "s/^version = \".*\"\$/version = \"${BUILD_VERSION}\"/" "$BUILD/pyproject.toml"
+if ! grep -qxF "version = \"${BUILD_VERSION}\"" "$BUILD/pyproject.toml"; then
+    echo "build.sh: failed to stamp version in the build copy" >&2
+    exit 1
+fi
+
+if [[ -x "${ROCM_PATH:-/opt/dtk}/bin/aicc" ]]; then
+    bash "$BUILD/packaging/build_h3_bf16_ops.sh"
+    sed -i '/^\[tool.setuptools.package-data\]$/a "hcu_sglang.multimodal_gen" = ["h3_bf16_ops.so"]' "$BUILD/pyproject.toml"
+    cat > "$BUILD/setup.py" <<'PY'
+from setuptools import Distribution, setup
+from wheel.bdist_wheel import bdist_wheel
+
+
+class NativeDistribution(Distribution):
+    def has_ext_modules(self):
+        return True
+
+
+class PlatformWheel(bdist_wheel):
+    def get_tag(self):
+        return "py3", "none", super().get_tag()[2]
+
+
+setup(distclass=NativeDistribution, cmdclass={"bdist_wheel": PlatformWheel})
+PY
 else
-    BUILD_VERSION="$VERSION"
+    echo "== aicc unavailable, building a portable wheel without gfx936 H3 BF16 ops =="
 fi
 
 echo "== building hcu-sglang-plugin ${BUILD_VERSION} ($BUILD) =="

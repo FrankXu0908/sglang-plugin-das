@@ -44,10 +44,18 @@ def around_minimax_h3_attend(original, attention, *args, **kwargs):
 
     if (
         not attention._use_fused_qknorm_rope
-        or not get_bool_env_var(_H3_4HEADS_ENV, "false")
         or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
     ):
+        return original(attention, *args, **kwargs)
+
+    if not get_bool_env_var(_H3_4HEADS_ENV, "false"):
+        from hcu_sglang.multimodal_gen.minimax_h3_bf16_ops import _ACTIVE, try_attend
+
+        if _ACTIVE.get():
+            out = try_attend(attention, *args, **kwargs)
+            if out is not None:
+                return out
         return original(attention, *args, **kwargs)
 
     token = _H3_4HEADS_ACTIVE.set(True)

@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 import torch
 
+from hcu_sglang.multimodal_gen import minimax_h3_bf16_ops as bf16_ops
 from hcu_sglang.multimodal_gen import minimax_h3_quant_env as envs
 from hcu_sglang.utils.detection import get_gcn_arch, is_hcu
 
@@ -29,6 +30,9 @@ def after_layer_init(result, layer, arch, quant_config, *args, **kwargs):
             and quant_config.fused
         )
     layer._hcu_fused_fp32_modulation = enabled
+    layer._hcu_bf16_ops = (
+        quant_config is None and is_hcu() and kwargs.get("prefix", "").startswith("blocks.")
+    )
     return result
 
 
@@ -45,6 +49,7 @@ def around_layer_forward(original, layer, *args, **kwargs):
             layer, allow_qkv=not (kwargs.get("ulysses_active") or kwargs.get("ring_active")),
         )
     token = _ACTIVE.set(active)
+    bf16_token = bf16_ops._ACTIVE.set(getattr(layer, "_hcu_bf16_ops", False))
     scope_token = _AFFINE_SCOPE.set(scope)
     try:
         result = original(layer, *args, **kwargs)
@@ -52,6 +57,7 @@ def around_layer_forward(original, layer, *args, **kwargs):
             raise RuntimeError("MiniMax H3 affine input was not consumed by its projection")
         return result
     finally:
+        bf16_ops._ACTIVE.reset(bf16_token)
         _AFFINE_SCOPE.reset(scope_token)
         _ACTIVE.reset(token)
 
@@ -169,6 +175,7 @@ def register_hooks(registry=None):
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     if registry is not None:
         HookRegistry = registry
+        bf16_ops.register_hooks(registry, HookType)
     prefix = "sglang.multimodal_gen.runtime.models.dits.minimax_h3."
     for name in ("MiniMaxH3DiTBlock", "MiniMaxH3FinalLayer"):
         HookRegistry.register(prefix + name + ".__init__", after_layer_init, HookType.AFTER)

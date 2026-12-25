@@ -227,3 +227,9 @@ RuntimeError: Paged KV cache block size must be divisible by 64 at gfx936 platfo
 原有 SRT `hcu` 入口保持不变，安装成功不等于模型验收通过。
 已验证范围见 [开发记录](hcu-sglang-development.md#2026-11-14-minimax-h3-image-原生-hcu-验收)；
 完整部署参数与回退统一见 adapter-das 的 `docs/image-dtk2610.md` §8。
+
+## 6. MiniMax-H3 BF16 主干算子
+
+在插件根目录运行 `bash packaging/build.sh`。当 `ROCM_PATH`（默认为 `/opt/dtk`）下存在 `bin/aicc` 时，构建脚本使用 DTK 预编译 gfx936 算子，输出平台 wheel。缺少编译器时生成通用 wheel，保留框架原有调用。使用 editable 安装时另运行 `bash packaging/build_h3_bf16_ops.sh`，确认生成 `hcu_sglang/multimodal_gen/h3_bf16_ops.so`。
+
+在 gfx936 上默认加速非量化主干的 BF16 eager 推理。AdaLN 沿用框架的融合开关。Q/K 归一化、RoPE、打包及输出重排要求 TP 切分后 28 头、头维度 128、RoPE 维度 96、Ulysses4、无 Ring、FA 后端，且未指定旧的 4 头优化。缺少共享库或输入不符合条件时沿用框架路径。启动服务前设置 `H3_BF16_OPS=0` 可单独关闭这六项优化。
