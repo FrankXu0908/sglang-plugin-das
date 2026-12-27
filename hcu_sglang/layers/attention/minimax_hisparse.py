@@ -123,7 +123,15 @@ class MiniMaxHiSparseVerify:
     topk = 16
     page_size = 128
 
-    def __init__(self, coordinator, request_slots: int, layers: int):
+    def __init__(self, coordinator, request_slots: int, layers: int, *, width: int = 8):
+        if width != 8 and not (
+            width in (4, 6, 7)
+            and os.environ.get("M31_HISPARSE_SHORT_VERIFY") == "1"
+            and os.environ.get("M31_HISPARSE_REAL_HEADWISE") == "1"
+            and os.environ.get("M31_HISPARSE_HEADWISE_SWAP") == "1"
+        ):
+            raise ValueError("Unsupported MiniMax HiSparse verify width")
+        self.width = width
         self.coordinator = coordinator
         self.pages = self.width * self.heads * self.topk
         self.buffer_size = coordinator.device_buffer_size
@@ -136,6 +144,10 @@ class MiniMaxHiSparseVerify:
         )
         if self.query_chunk_size not in (4, 8):
             raise ValueError("MiniMax HiSparse verify query chunk must be 4 or 8")
+        if self.width != 8:
+            if self.query_chunk_size != 8:
+                raise ValueError("Short verify requires a full query group")
+            self.query_chunk_size = self.width
         min_pages = self.query_chunk_size * self.heads * (self.topk - 1) + 2
         if self.compact_hot_buffer and not self.headwise and (
             os.environ.get("M31_HISPARSE_AB_COMPACT_HOT") != "1"
@@ -164,7 +176,10 @@ class MiniMaxHiSparseVerify:
             if self.swap_launch not in supported_launches:
                 raise ValueError("Invalid MiniMax HiSparse tiled swap launch")
         if self.headwise and (
-            not self.width * self.topk <= self.buffer_size // self.page_size <= 256
+            not (
+                self.width * self.topk <= self.buffer_size // self.page_size <= 256
+                or (self.buffer_size == 384 * self.page_size and os.environ.get("M31_HISPARSE_REAL_HEADWISE") == "1")
+            )
             or self.query_chunk_size != self.width
             or not self.direct_verify_indices
             or not self.tiled_swap
@@ -318,7 +333,7 @@ class MiniMaxHiSparseVerify:
             batch * self.width,
             self.topk,
         ):
-            raise ValueError("MiniMax HiSparse expects fixed-width verify8 TopK")
+            raise ValueError("MiniMax HiSparse expects fixed-width verify TopK")
         layer = layer_id - c.mem_pool_device.start_layer
         tags = self.labels[layer]
         if self.fast_plan:
@@ -337,6 +352,7 @@ class MiniMaxHiSparseVerify:
                 indices_output=indices_output,
                 direct_verify_indices=self.direct_verify_indices,
                 headwise=self.headwise,
+                width=self.width,
             )
         else:
             rows = torch.arange(batch, device=reqs.device)
@@ -402,7 +418,14 @@ class MiniMaxHiSparseVerify:
             )
         k = c.mem_pool_device.get_key_buffer(layer_id)
         v = c.mem_pool_device.get_value_buffer(layer_id)
-        if not self.direct_verify_indices:
+        if self.headwise and os.environ.get("M31_HISPARSE_REAL_HEADWISE") == "1":
+            from .minimax_hisparse_plan import stage_headwise_tail
+
+            stage_headwise_tail(
+                reqs, c.num_real_reqs, topk_idx, seq_lens, c.req_to_device_buffer,
+                self.buffer_size, plan.indices, k, v, width=self.width,
+            )
+        elif not self.headwise:
             copy_cache_planned_mha(
                 plan.verify_src,
                 plan.verify_dst,

@@ -34,11 +34,18 @@ def _validate(original, server_args):
         and not cfg.disaggregation_decode_enable_radix_cache
         and cfg.disaggregation_decode_host_receive_threshold == 1
         and cfg.speculative_algorithm == "DSPARK"
-        and cfg.speculative_num_draft_tokens == 8
+        and (
+            cfg.speculative_num_draft_tokens == 8
+            or (
+                cfg.speculative_num_draft_tokens in (4, 6, 7)
+                and os.getenv("M31_HISPARSE_REAL_HEADWISE") == "1"
+                and os.getenv("M31_HISPARSE_SHORT_VERIFY") == "1"
+            )
+        )
         and read_ragged_verify_mode() is RaggedVerifyMode.STATIC
         and cfg.page_size == 128
     ):
-        raise ValueError("MiniMax HiSparse requires HIP FlashMLA PD Decode, static DSpark verify8, page size 128 and PP/CP/DCP=1")
+        raise ValueError("MiniMax HiSparse requires HIP FlashMLA PD Decode, static DSpark verify8 or opt-in verify4/6/7, page size 128 and PP/CP/DCP=1")
     config = json.loads(cfg.hisparse_config or "{}")
     size = config.get("device_buffer_size", 2 * config.get("top_k", 2048))
     ratio = config.get("host_to_device_ratio", 2)
@@ -47,17 +54,26 @@ def _validate(original, server_args):
     headwise = os.getenv("M31_HISPARSE_HEADWISE_SWAP") == "1"
     if query not in (4, 8) or (query != 8 and not compact):
         raise ValueError("Split-query MiniMax HiSparse requires fake PD compact staging")
+    live = os.getenv("M31_HISPARSE_REAL_HEADWISE") == "1"
+    if live and not (
+        cfg.disaggregation_transfer_backend == "mooncake"
+        and headwise and size in (32768, 49152)
+        and os.getenv("M31_HISPARSE_FAKE_VALIDATE") != "1"
+        and os.getenv("M31_HISPARSE_AB_COMPACT_HOT") != "1"
+        and os.getenv("M31_HISPARSE_TILED_SWAP") in ("256,4", "256,8", "128,4")
+    ):
+        raise ValueError("Real head-wise staging requires Mooncake, 32768 or 49152 slots and a head-wise tiled swap")
     if headwise and not (
-        compact and query == 8 and all(os.getenv(name) == "1" for name in (
+        (compact or live) and query == 8 and all(os.getenv(name) == "1" for name in (
             "M31_HISPARSE_STABLE_SLOTS", "M31_HISPARSE_HIP_STABLE_PLAN",
             "M31_HISPARSE_FAST_PLAN", "M31_HISPARSE_DIRECT_VERIFY_INDICES",
         ))
     ):
-        raise ValueError("Head-wise MiniMax HiSparse requires fake PD compact staging and direct HIP stable slots")
+        raise ValueError("Head-wise MiniMax HiSparse requires compact fake or real Mooncake staging and direct HIP stable slots")
     min_size = query * 16 * 128 if headwise else (query * 4 * 15 + 2) * 128 if compact else 65536
     if (
         type(size) is not int or size < min_size or size % 128
-        or (headwise and size > 256 * 128)
+        or (headwise and size > 256 * 128 and not (live and size == 384 * 128))
         or type(ratio) not in (int, float) or not math.isfinite(ratio) or ratio < 1
     ):
         raise ValueError(f"MiniMax HiSparse requires a page-aligned device buffer >= {min_size} and host ratio >= 1")

@@ -74,7 +74,11 @@ def coordinator_init(
                     f"for this backend, got {self.mem_pool_device.head_num}."
                 )
             if use_m3_flashmla and (
-                num_draft_tokens != 8
+                (num_draft_tokens != 8 and not (
+                    num_draft_tokens in (4, 6, 7)
+                    and os.environ.get("M31_HISPARSE_REAL_HEADWISE") == "1"
+                    and os.environ.get("M31_HISPARSE_SHORT_VERIFY") == "1"
+                ))
                 or self.mem_pool_device.page_size != 128
                 or self.mem_pool_device.head_dim != 128
                 or self.mem_pool_device.v_head_dim != 128
@@ -82,7 +86,7 @@ def coordinator_init(
                 or kvcache.index_kv_pool is not None
             ):
                 raise ValueError(
-                    "MiniMax FlashMLA HiSparse requires MSA128 verify8 "
+                    "MiniMax FlashMLA HiSparse requires MSA128 verify8 or opt-in verify4/6/7 "
                     "with K-only indexers on all layers"
                 )
             self.item_size_bytes = self.mem_pool_device.bytes_per_token_k
@@ -183,7 +187,7 @@ def coordinator_init(
         )
 
         self.m3_flashmla_verify = MiniMaxHiSparseVerify(
-            self, max_num_req_slots, layer_num
+            self, max_num_req_slots, layer_num, width=num_draft_tokens
         )
     if isinstance(self.token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator):
         self.token_to_kv_pool_allocator.configure_spec_scratch(

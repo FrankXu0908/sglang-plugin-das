@@ -40,6 +40,60 @@ def apply_qwen4_serve_defaults(argv=None):
     return recipes.apply(argv=argv, restart=argv is None)
 
 
+_M31_PD_COMMON = {
+    "HCU_PLUGIN_MINIMAX_M31_FLASHMLA": "1",
+    "HCU_PLUGIN_MINIMAX_M31_DEEPEP": "1",
+    "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "0",
+    "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "900",
+    "SGLANG_USE_INT4_W4A8": "1",
+    "SGLANG_USE_W4A8_CONTIGUOUS_HIPC": "1",
+    "SGLANG_USE_W4A8_MASKED_HIPC": "1",
+    "SGLANG_W4A8_TPMOE_BACKEND": "lightop",
+    "SGLANG_USE_LIGHTOP_W4A8_MARLIN_MOE": "0",
+    "SGLANG_USE_DEEPGEMM_MOE": "0",
+    "SGLANG_USE_LIGHTOP_OAI_INT8_QUANT": "1",
+    "SGLANG_USE_LIGHTOP_GEMMA_RMSNORM": "1",
+    "SGLANG_MINIMAX_INDEX_FP8": "dot",
+    "SGLANG_MINIMAX_CACHE_PREFILL_INDEX_METADATA": "1",
+    "SGLANG_OPT_USE_MINIMAX_ROUTER_GEMV": "1",
+    "MSA_STAGE1_KERNEL": "v8",
+    "FLASH_MLA_MSA128_FP8_SPLIT_POLICY": "verify8",
+    "SGLANG_PROFILE_V2": "0",
+    "SGLANG_SIMULATE_ACC_LEN": "0",
+    "SGLANG_EPLB_AUTO_START_RECORDER": "0",
+    "SGLANG_MINIMAX_DSPARK_INT8_KV_ONLY": "1",
+}
+_M31_PD_ROLES = {
+    "prefill": {
+        "SGLANG_USE_LIGHTOP_MINIMAX_QK_ROPE": "1",
+        "SGLANG_MINIMAX_PREFILL_DEVICE_SEGMENT_LENS": "0",
+        "SGLANG_MINIMAX_CP_PACK_PREFILL_SEGMENTS": "0",
+        "M31_STAGE1_GRAPH_MAX_KV_LEN": "201088",
+    },
+    "decode": {
+        "SGLANG_USE_LIGHTOP_MINIMAX_QK_ROPE": "0",
+        "SGLANG_M3_OPTIMIZE_SPARSE_ATTN_PREP": "1",
+        "SGLANG_MINIMAX_FLASH_MLA_FP8_VERIFY_SPLITS": "2",
+        "SGLANG_RAGGED_VERIFY_MODE": "static",
+        "SGLANG_DSPARK_FOLDED_PROPOSAL": "0",
+        "SGLANG_DSPARK_USE_GREEDY_DRAFT": "0",
+        "HCU_PLUGIN_MINIMAX_M31_HISPARSE": "0",
+        "M31_STAGE1_GRAPH_MAX_KV_LEN": "111104",
+    },
+}
+
+
+def apply_minimax_m31_serve_defaults():
+    launch = sys.modules.get("hcu_adapter.infra.minimax_m31_launch")
+    role = getattr(launch, "active_role", None)
+    if role not in _M31_PD_ROLES:
+        return
+    for key, value in {**_M31_PD_COMMON, **_M31_PD_ROLES[role]}.items():
+        os.environ.setdefault(key, value)
+    fixed = os.getenv("SGLANG_MINIMAX_BATCH_INVARIANT_ROUTER") == "1"
+    os.environ.setdefault("SGLANG_OPT_USE_BF16_ROUTER_GEMM", "1" if fixed else "0")
+
+
 _GLM53_BASE = {
     "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "python",
     "SGLANG_USE_LIGHTOP": "1",

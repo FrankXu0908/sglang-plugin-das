@@ -461,6 +461,93 @@ class DeepEPW4A8Tests(unittest.TestCase):
                 object(), dispatch._replace(num_recv_tokens_per_expert=[255, 1])
             )
 
+class MiniMaxDeepEPTests(unittest.TestCase):
+    def test_auto_combine_hook_requires_the_active_low_latency_receiver(self):
+        from hcu_sglang.layers.moe import deepep_current as ep
+
+        dispatcher = object.__new__(ep.DeepEPDispatcher)
+        dispatcher.deepep_mode = DeepEPMode.AUTO
+        dispatcher._low_latency_dispatcher = SimpleNamespace(return_recv_hook=True)
+        dispatcher._normal_dispatcher = object()
+        dispatcher._deepep_combine_hooks = None
+        hook = Mock()
+        with patch.object(ep, "get_is_extend_in_batch", return_value=False):
+            handle = dispatcher.register_deepep_combine_hook(hook)
+            dispatcher._deepep_combine_hooks(dispatcher)
+            hook.assert_called_once_with(dispatcher)
+            handle.remove()
+            dispatcher._deepep_combine_hooks(dispatcher)
+            hook.assert_called_once()
+            dispatcher._low_latency_dispatcher.return_recv_hook = False
+            with self.assertRaises(ValueError):
+                dispatcher.register_deepep_combine_hook(hook)
+        dispatcher._low_latency_dispatcher.return_recv_hook = True
+        with patch.object(ep, "get_is_extend_in_batch", return_value=True):
+            with self.assertRaises(ValueError):
+                dispatcher.register_deepep_combine_hook(hook)
+
+    def test_m31_pack_preserves_scale_and_owns_dispatch_in_both_modes(self):
+        import deepgemm
+        from hcu_sglang.layers.moe import deepep_w4a8, minimax_m31_moe
+        from hcu_sglang.layers.quantization import slimquant_w4a8_marlin as quant
+
+        layer = torch.nn.Module()
+        layer.dispatcher = Mock()
+        for name, width in (("w13", 1280), ("w2", 64)):
+            weight = torch.ones(2, width, 32, dtype=torch.int8)
+            scale = torch.full((2, width, 1), 1.0 / 16)
+            layer.register_parameter(name + "_weight", torch.nn.Parameter(weight, requires_grad=False))
+            layer.register_parameter(name + "_weight_scale", torch.nn.Parameter(scale, requires_grad=False))
+        method = object.__new__(quant.SlimQuantW4A8Int8MarlinMoEMethod)
+        method.quant_config = quant.SlimQuantW4A8Int8MarlinConfig()
+        method.use_deepep = True
+        switches = {
+            "HCU_PLUGIN_MINIMAX_M31_DEEPEP", "SGLANG_USE_W4A8_CONTIGUOUS_HIPC",
+            "SGLANG_USE_W4A8_MASKED_HIPC",
+        }
+        with (
+            patch.object(quant, "get_moe_a2a_backend", return_value=SimpleNamespace(is_megamoe=lambda: False)),
+            patch.object(quant, "_is_hcu", True),
+            patch.object(quant, "_use_lightop_w4a8_marlin_moe", False),
+            patch.object(quant, "get_bool_env_var", side_effect=switches.__contains__),
+            patch.object(deepgemm, "pack_w4a8_moe_hipc_weight", side_effect=lambda w: w) as pack,
+            patch.object(deepep_w4a8, "configure_hipc") as generic,
+        ):
+            method.process_weights_after_loading(layer)
+        generic.assert_not_called()
+        self.assertEqual([c.args[0].shape[1] for c in pack.call_args_list], [1280, 64])
+        self.assertTrue(layer._minimax_w4a8_hipc)
+        self.assertTrue(torch.all(layer.w13_weight_scale == 1.0 / 16))
+        self.assertTrue(torch.all(layer.w2_weight_scale == 1.0 / 16))
+        layer.dispatcher.set_quant_config.assert_called_once()
+        config = layer.dispatcher.set_quant_config.call_args.args[0]
+        self.assertEqual(config["normal_expert_alignment"], 256)
+        self.assertEqual(config["normal_dispatcher_output_dtype"], "int8")
+        self.assertEqual(config["low_latency_dispatcher_output_dtype"], "int8")
+        x = torch.ones(2, 64, dtype=torch.int8)
+        ids = torch.tensor([[0], [1]])
+        weights = torch.ones(2, 1)
+        dispatches = (
+            ("_normal", hooks.D.DeepEPNormalDispatchOutput(x, torch.ones(2, 1), ids, weights, [256, 256])),
+            ("_low_latency", hooks.D.DeepEPLLDispatchOutput(
+                x[:, None], torch.ones(2, 1, 1), ids, weights, torch.ones(2, dtype=torch.int32), 1
+            )),
+        )
+        original = Mock()
+        for name, dispatch in dispatches:
+            with (
+                self.subTest(name=name),
+                patch.object(hooks, "_is_hcu", True),
+                patch.object(minimax_m31_moe, name, return_value=x.bfloat16()) as gemm,
+            ):
+                result = hooks.around_run_moe_core(original, layer, dispatch)
+                gemm.assert_called_once_with(layer, dispatch)
+                self.assertIs(result.topk_ids, ids)
+                self.assertIs(result.topk_weights, weights)
+                self.assertIs(result.hidden_states, gemm.return_value)
+        original.assert_not_called()
+
+
 class DeepEPContiguousWidthTests(unittest.TestCase):
     def load_layer(self, n1, n2):
         import deepgemm
@@ -563,12 +650,17 @@ class DeepEPContiguousWidthTests(unittest.TestCase):
         layer, _ = self.load_layer(1280, 64)
         x = torch.ones(2, 4, 64, dtype=torch.int8)
         dispatch = hooks.D.DeepEPLLDispatchOutput(x, torch.ones(2, 4, 1), torch.tensor([[0, -1]]), torch.tensor([[1., 0.]]), torch.tensor([4, 0], dtype=torch.int32), 4)
+        layer.dispatcher = Mock(spec=hooks.D.DeepEPDispatcher)
+        layer.dispatcher.overlap_args = None
+        layer.dispatcher._combine_input_dispatch_output = dispatch
 
         def gemm(a, b, out, mask, expected):
             out.fill_(float("nan"))
             out[..., :1280 if out.shape[-1] == 1536 else 64].fill_(2)
 
-        def quantize(gateup, mask):
+        def quantize(gateup, *, tokens_per_expert, expect_m):
+            self.assertIs(tokens_per_expert, dispatch[4])
+            self.assertEqual(expect_m, 4)
             self.assertEqual(gateup.shape, (2, 4, 1280))
             self.assertTrue(gateup.is_contiguous())
             self.assertTrue(torch.isfinite(gateup).all())
@@ -579,6 +671,7 @@ class DeepEPContiguousWidthTests(unittest.TestCase):
             patch("lightop.activation.fuse_silu_mul_quant_ep", side_effect=quantize),
         ):
             output = deepep_w4a8.run_masked_moe_core(layer, dispatch)
+        layer.dispatcher.record_combine_input_ready_event.assert_called_once_with(dispatch)
         self.assertEqual(output.hidden_states.shape, (2, 4, 64))
         self.assertTrue(output.hidden_states.is_contiguous())
         torch.testing.assert_close(output.hidden_states, torch.full((2, 4, 64), 2, dtype=torch.bfloat16))
