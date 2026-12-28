@@ -8370,3 +8370,10 @@ DTK 26.10、PyTorch HIP 2.13、BW1000、adapter-das `7368595`，在原实验版�
 ### 发布分支集成验证
 
 在 `release/sglang_v1.0.0` 的 `3164771` 上保留 #442 的编译缓存与 #445 的目标缓冲区接口。单卡 OutProj 将可选输出缓冲区传给 GEMM。执行 `bash packaging/build_h3_bf16_ops.sh`，库 SHA-256 为 `10c7aad034e0bf2f95405e8e76517173c34963167cc127063a7dcc44da496118`。在同一设备用上述原 JIT 动态库复核 1、17、257、37824 行，Q、K、V 的位差异均为零。单卡环境运行插件注册、BF16、GEMM、OutProj、Q/K、视频 VAE 和 IPC 专项测试，共 49 项。上述 50 步计时来自合并发布分支改动前的实验版，未在集成版本重跑 50 步和多卡推理。
+## 2026-12-28 GLM-5.3-Flash 整数量化的 DeepGEMM 默认路径
+
+仅修改 `hcu_sglang/serve_defaults.py`、`tests/test_glm53_serve_defaults.py` 和本记录。Flash INT8 与 W4A8 启动时不再注入 `SGLANG_INT8_DEEPGEMM_ASM=1`，保留用户显式值。权重打包和 DeepEP 分发沿用同一默认关闭的开关。
+
+支持 pair32 的 HCU 上，INT8 DeepEP 的 normal 沿用 contiguous，low_latency 默认使用 masked pair32（MODE=1001）。auto 仅在 contiguous 也返回七维 pair32 时按 #409 共享权重，三维布局仍分开保存。显式启用 ASM 仍会选择原 masked ASM 路径。
+
+本地复现两种量化的旧默认值后，修复后的回归用例、12 项权重分发测试和 72 组启动参数检查通过。参数检查覆盖 IFB、预填充、解码和独立编码器，交叉三种 DeepEP 模式及未设置、显式关闭、显式开启。全量单测受依赖缺失、平台差异和基线哈希不一致影响，未通过。未实测 HCU 内核、dense MODE=1002 网格写入、实际显存、图重放、性能或端到端精度。

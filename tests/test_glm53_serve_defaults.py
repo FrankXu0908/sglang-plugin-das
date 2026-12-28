@@ -735,13 +735,23 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
             with self.subTest(method=method), patch.dict(os.environ, clear=True):
                 s = self.apply(config, "--attn-dp-size=8", "--ep-size=8")
                 self.assertEqual(s["SGLANG_REUSE_W8A8_INT8_EP_MOE_WORKSPACE"], "65536")
-                self.assertEqual(s["SGLANG_INT8_DEEPGEMM_ASM"], "1")
+                self.assertNotIn("SGLANG_INT8_DEEPGEMM_ASM", s)
+                self.assertNotIn("SGLANG_INT8_DEEPGEMM_ASM", os.environ)
                 self.assertEqual("HCU_SLIMQUANT" in s, method == "slimquant_w4a8")
                 self.assertNotIn("SGLANG_USE_FP8_W8A8_MOE", s)
             with patch.dict(os.environ, clear=True):
                 s = self.apply(config, "--encoder-only")
                 self.assertEqual(s["SGLANG_USE_LIGHTOP"], "1")
                 self.assertNotIn("SGLANG_USE_DEEPGEMM_MOE", s)
+                self.assertNotIn("SGLANG_INT8_DEEPGEMM_ASM", os.environ)
+            for value in ("0", "1"):
+                key = "SGLANG_INT8_DEEPGEMM_ASM"
+                with self.subTest(method=method, value=value), patch.dict(
+                    os.environ, {key: value}, clear=True
+                ):
+                    s = self.apply(config, "--disaggregation-mode=decode")
+                    self.assertNotIn(key, s)
+                    self.assertEqual(os.environ[key], value)
 
     def test_unrelated_model_dtype_or_device(self):
         self.assertEqual(self.apply({"model_type": "qwen4_exp"}), {})
