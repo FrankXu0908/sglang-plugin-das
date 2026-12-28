@@ -52,6 +52,12 @@ def around_layer_forward(original, layer, *args, **kwargs):
     bf16_token = bf16_ops._ACTIVE.set(getattr(layer, "_hcu_bf16_ops", False))
     scope_token = _AFFINE_SCOPE.set(scope)
     try:
+        if hasattr(layer, "layer_index") and not torch.compiler.is_compiling():
+            from hcu_sglang.multimodal_gen.minimax_h3_ipc import try_block
+
+            output = try_block(layer, args[0] if args else kwargs.get("x"), kwargs)
+            if output is not None:
+                return output
         result = original(layer, *args, **kwargs)
         if scope is not None and scope.pending is not None:
             raise RuntimeError("MiniMax H3 affine input was not consumed by its projection")
