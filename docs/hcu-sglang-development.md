@@ -8400,3 +8400,15 @@ SGLang 1.0.0 已提供 `DPShutdownVote`，旧的 prefill 同步入口在该版�
 本次在 `tests/runtime/decode_graph_sync_cpu.py` 新增 4 项回归，修复前出现 2 项断言失败和 2 项属性错误。修复后用 1.0.0 参考源码的调度、准入及图后端方法模拟设备和通信，宿主和插件批次元数据路径各通过 34 项专项检查。另用宿主方法核对了 Full Prefill 的两侧否决、DSpark 无图草稿和 EAGLE 仅关闭 draft extend 的两种来源（显式禁用、后端不支持）。两侧请求数为 2 和 5 时统一走 eager，2 和 3 且通信兼容时允许重放。通信序列由测试模拟，第二轮只检查到首次 draft dispatch 前。
 
 本地 L0、CI Ruff 规则及差异空白检查通过。盲审前的全仓 unittest 共 794 项，跳过 129 项、错误 32 项、失败 4 项。与干净基线的异常项一致，涉及缺失的宿主和算子依赖，以及既有来源与语法树指纹差异。未改动这些无关契约。尚未验证完整插件加载、八卡 DCP 实际通信、Breakable 回调、换输入重放、端到端精度及性能。
+
+## 2026-12-28 GLM-5.3 W4A8 的 HCU Ragged MQA 显存回退
+
+在 SGLang 1.0.0 的 EAGLE 草稿模型预填充过程中，DSA Indexer 申请约 1.3 GiB 的 logits 时曾触发八卡 OOM。本次改动位于 `hcu_sglang/layers/attention/current_dsa/indexer.py`，保持启动参数和量化方式不变。
+
+- 在 HCU 上首次测量时，设备容量不超过 64 GiB 或可用显存低于 8 GiB 时，将单块 FP32 logits 的逻辑预算限制为 512 MiB，同时保留更小的预算。显式预算路径也会检查显存。实际分配还包括算子的对齐开销和工作区。
+- 整块和分块计算共用同一 HCU 调用。发生 `torch.OutOfMemoryError` 后，退出异常处理、清理空闲缓存，按本次失败矩阵的逻辑大小和现有预算中较小者减半，按设备记住新的上限。从失败行重排剩余查询，保留各请求组的 K 范围和全局写回位置。每块写回后释放 logits。Graph 捕获期间、单行仍失败或出现其他类型异常时直接抛出。
+- 本次只调整 `_get_topk_ragged` 及其预算路径。未改动 CP、Paged MQA、LightOp 内核或 `serve_defaults.py`。取消验证进程的插件覆盖路径并重启即可恢复安装版本。
+
+验证基线为 `4a4a984e`。容器内安装的 HCU 插件版本为 `1.0.0+hcu.2612251939.g7e5016.sglang1.0.0`，其 Indexer 与本地修改前的 SHA-256 均为 `cfd21e2fa85419be7eff8482a0c2ef26c2d3b53a679f6d7c5cbaa352519fd8e2`。在 gfx936 上使用 LightOp 0.6.0（`6db7fc`）的真实 BF16 MQA，固定 32 个头、头维度 128，注入首次分配异常。用 PyTorch TopK 比较恢复结果与整块输出。Q=2112、K=65536 时，首次 2048 行回退到 1024 行，logits 及 Top 2048 完全一致。Q=64、K=4096 时，最大绝对误差为 1.53e-5，所有行的索引集合一致，3 行的排序有差别。该检查未覆盖真实内存碎片和融合 TopK 的全部输入。
+
+本地执行 `python -m unittest discover -s tests -p 'test_mqa*.py'`，22 项通过，含 13 项新的预算与回退测试。

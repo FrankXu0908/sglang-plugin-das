@@ -59,8 +59,8 @@
           "source": "Indexer",
           "owned": "Indexer",
           "ast_sha256": "4a9a9d46e6f434961b531676a4fa72abcd4e435181aba238aee2db9272a2d0ce",
-          "owned_ast_sha256": "1ac956bec19e775dd1c6c67c5d032d987890b08ccba7ae5ec3e2ccfbd8ec0508",
-          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule() sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Indexer.prepare_merged_k_gate compatibility (PR #307, 55c9f567). Disable CUDA-only use_dsa_indexer_fusion when _is_hcu is true so HCU forward paths retain separate wk and weights_proj."
+          "owned_ast_sha256": "1e868326696e44b596a85573d9086eb0b5ef6429732d516a2ba7d706021ba406",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule() sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Indexer.prepare_merged_k_gate compatibility (PR #307, 55c9f567). Disable CUDA-only use_dsa_indexer_fusion when _is_hcu is true so HCU forward paths retain separate wk and weights_proj. Bound HCU ragged MQA scratch and retry smaller Q slices after allocation failure."
         },
         {
           "source": "Indexer.__init__",
@@ -157,19 +157,23 @@
         {
           "source": "Indexer._get_mqa_logits_budget_bytes",
           "owned": "Indexer._get_mqa_logits_budget_bytes",
-          "ast_sha256": "df5b264eb820b75c5e47a7745f316f9531fa4c41feaec1ab4f738ebaad18b54f"
+          "ast_sha256": "df5b264eb820b75c5e47a7745f316f9531fa4c41feaec1ab4f738ebaad18b54f",
+          "owned_ast_sha256": "6416bca83c614111bcaaea72d6d6307b021ab1346edb4c39093b4ba338b29989",
+          "adaptation": "Limit eager HCU MQA logits on low-memory devices and retain the measured per-device budget."
         },
         {
           "source": "Indexer._legacy_mqa_logits_chunk_decision",
           "owned": "Indexer._legacy_mqa_logits_chunk_decision",
-          "ast_sha256": "a87f3a942cd702848ab7f21110dd52a380497a1993f60766ad83c50bd4d199c4"
+          "ast_sha256": "a87f3a942cd702848ab7f21110dd52a380497a1993f60766ad83c50bd4d199c4",
+          "owned_ast_sha256": "bbc683af8ae62f1604d32988edb5739f8817b41e6b398fc3198df68121f4fdee",
+          "adaptation": "Apply the HCU low-memory guard and preserve learned OOM limits with explicit budgets."
         },
         {
           "source": "Indexer._get_topk_ragged",
           "owned": "Indexer._get_topk_ragged",
           "ast_sha256": "aea1771201ff36b73b48af7aeedf4f51d76420b99f9edb5093fa8f73c055c0be",
-          "owned_ast_sha256": "fceffcb0e29e4278b52309613d58cf7ec5a7b8a5c90066758e4af589b7663962",
-          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156)."
+          "owned_ast_sha256": "f8785c25f60428267ae6f31ed4e33e3ba21110c1ece54dc3b7faa81d876a36bd",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156). Retry failed HCU logits slices with fewer Q rows and release completed chunks before the next allocation."
         },
         {
           "source": "Indexer._forward_cuda_k_only",
