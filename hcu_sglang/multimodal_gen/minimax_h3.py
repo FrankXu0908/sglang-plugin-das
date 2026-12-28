@@ -116,8 +116,11 @@ def _run_denoising_full_loop(original, stage, batch, server_args):
     from sglang.multimodal_gen.runtime.layers.usp import _A2A_STAGING_BUFFERS
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
+    from hcu_sglang.multimodal_gen.minimax_h3_ipc import request_scope
+
     try:
-        return original(stage, batch, server_args)
+        with request_scope(stage):
+            return original(stage, batch, server_args)
     finally:
         if _A2A_STAGING_BUFFERS:
             import torch

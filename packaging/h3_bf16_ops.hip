@@ -27,10 +27,14 @@ __device__ __forceinline__ F2 sum4(U4 v) {
   F2 a = widen(v.x), b = widen(v.y), c = widen(v.z), d = widen(v.w);
   return add(add(mul(a, a), mul(b, b)), add(mul(c, c), mul(d, d)));
 }
-template <bool Gated>
+struct Destinations {
+  U4 *ptr[4];
+};
+
+template <bool Gated, bool Reduce = false>
 __global__ void adanorm(U4 *x, const U4 *gate, const U4 *other, const U4 *w,
                         const U4 *shift, const U4 *scale, const int64_t *idx,
-                        U4 *out, int stride, float eps) {
+                        U4 *out, int stride, float eps, const U4 *peer = nullptr) {
   unsigned row = blockIdx.x, t = threadIdx.x;
   unsigned offset = row * 672 + t;
   unsigned mod = idx[row] * stride + t;
@@ -39,12 +43,22 @@ __global__ void adanorm(U4 *x, const U4 *gate, const U4 *other, const U4 *w,
     second = x[offset + 512];
   if constexpr (Gated) {
     U4 g = gate[mod], b = other[offset], g2 = {}, b2 = {};
+    U4 remote = {}, remote2 = {};
+    if constexpr (Reduce) {
+      remote = peer[offset];
+      if (t < 160)
+        remote2 = peer[offset + 512];
+    }
     if (t < 160) {
       g2 = gate[mod + 512];
       b2 = other[offset + 512];
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
+      if constexpr (Reduce) {
+        b[j] = narrow(add(widen(b[j]), widen(remote[j])));
+        b2[j] = narrow(add(widen(b2[j]), widen(remote2[j])));
+      }
       first[j] = residual(first[j], b[j], g[j]);
       second[j] = residual(second[j], b2[j], g2[j]);
     }
@@ -99,17 +113,20 @@ __global__ void merge_heads(const U4 *__restrict__ a, U4 *__restrict__ out,
   out[i] = a[(group * n + row) * 112 + col];
 }
 
-template <int Threads>
+template <int Threads, bool Reduce = false>
 __global__ void gate_only(U4 *x, const U4 *other, const U4 *gate,
-                          const int64_t *index, int stride, int n) {
+                          const int64_t *index, int stride, int n, const U4 *peer = nullptr) {
   unsigned i = blockIdx.x * Threads + threadIdx.x;
   if (i >= n * 672)
     return;
   unsigned r = i / 672;
   U4 a = x[i], b = other[i], g = gate[index[r] * stride + i % 672];
 #pragma unroll
-  for (int j = 0; j < 4; ++j)
+  for (int j = 0; j < 4; ++j) {
+    if constexpr (Reduce)
+      b[j] = narrow(add(widen(b[j]), widen(peer[i][j])));
     a[j] = residual(a[j], b[j], g[j]);
+  }
   x[i] = a;
 }
 
@@ -159,15 +176,20 @@ __device__ __forceinline__ U4 norm_rope(U4 val, U4 weight, U4 cos, U4 sin,
   }
   return result;
 }
-template <int Threads>
+template <int Threads, bool Exchange = false>
 __global__ void qkv_pack(const U4 *q, const U4 *k, const U4 *v, const U4 *wq,
                          const U4 *wk, const U4 *cache, const int64_t *pos,
-                         U4 *out, int n, float eps) {
+                         U4 *out, int n, float eps, Destinations peers = {}, int rank = 0) {
   unsigned i = blockIdx.x * Threads + threadIdx.x;
   if (i >= n * 448)
     return;
   unsigned row = i / 448, head = i / 16 % 28, lane = i % 16;
-  unsigned dest = ((head / 7 * n + row) * 7 + head % 7) * 48 + lane;
+  unsigned group = head / 7;
+  if constexpr (Exchange) {
+    out = peers.ptr[group];
+    group = rank;
+  }
+  unsigned dest = ((group * n + row) * 7 + head % 7) * 48 + lane;
   unsigned src = row * 1344 + head * 16 + lane;
   unsigned c = pos[row] * 12 + lane % 6;
   U4 a = q[src], b = k[src], val = v[src];
@@ -210,3 +232,5 @@ extern "C" int h3_qpack(U4 *q, U4 *k, U4 *v, U4 *wq, U4 *wk, U4 *cache,
                                                       pos, out, n, eps);
   return hipGetLastError();
 }
+
+#include "h3_ipc.h"

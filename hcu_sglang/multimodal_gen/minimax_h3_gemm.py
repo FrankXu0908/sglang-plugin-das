@@ -94,7 +94,7 @@ def _supported_device(index):
     return get_gcn_arch(index).partition(":")[0] == "gfx936"
 
 
-def try_gemm(projection, x, weight, bias):
+def try_gemm(projection, x, weight, bias, *, out=None):
     shape = _SHAPES.get(projection)
     if shape is None:
         return None
@@ -129,7 +129,14 @@ def try_gemm(projection, x, weight, bias):
             return None
         hip, module, kernels = loaded
         rows = x.shape[0]
-        out = x.new_empty((rows, n))
+        if out is None:
+            out = x.new_empty((rows, n))
+        elif (
+            out.shape != (rows, n) or out.device != x.device or out.dtype != x.dtype
+            or not out.is_contiguous() or out.data_ptr() & 15
+            or torch._C._overlaps(out, x) or torch._C._overlaps(out, weight)
+        ):
+            raise ValueError("Invalid MiniMax-H3 GEMM destination")
         ptr = ctypes.c_void_p
         args = (ptr(x.data_ptr()), ptr(weight.data_ptr()), ptr(out.data_ptr()), ctypes.c_int(rows))
         argv = (ptr * len(args))(*map(ctypes.addressof, args))

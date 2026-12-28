@@ -166,7 +166,16 @@ class TestMiniMaxH3Gemm(unittest.TestCase):
                     gate, up = hidden.chunk(2, dim=1)
                     gate.copy_(torch.nn.functional.silu(gate) * up)
                     self.assertEqual(gate.stride(), (14336, 1))
+                    destination = torch.empty_like(x[:rows])
+                    for invalid in (destination[:, :-1], destination.t(), hidden[:, :5376], gate):
+                        with self.assertRaises(ValueError):
+                            gemm.try_gemm("fc2", gate, fc2, None, out=invalid)
+                    with self.assertRaises(ValueError):
+                        gemm.try_gemm("fc2", gate, fc2, None, out=hidden.view(-1)[:rows * 5376].view(rows, 5376))
                     for activation in (gate, gate.contiguous()):
                         actual = gemm.try_gemm("fc2", activation, fc2, None)
+                        result = gemm.try_gemm("fc2", activation, fc2, None, out=destination)
+                        self.assertIs(result, destination)
+                        self.assertTrue(torch.equal(result.view(torch.int16), actual.view(torch.int16)))
                         ref = torch.nn.functional.linear(activation, fc2)
                         self.assertTrue(torch.equal(actual.view(torch.int16), ref.view(torch.int16)))

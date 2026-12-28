@@ -54,7 +54,7 @@ def _supported_device(index):
     return get_gcn_arch(index).partition(":")[0] == "gfx936"
 
 
-def try_outproj(x, weight, bias):
+def try_outproj(x, weight, bias, *, out=None):
     if (
         bias is not None
         or x.ndim != 2
@@ -78,7 +78,12 @@ def try_outproj(x, weight, bias):
         library = _load_library()
         if library is None:
             return None
-        out = x.new_empty((x.shape[0], weight.shape[0]))
+        shape = (x.shape[0], weight.shape[0])
+        if out is None:
+            out = x.new_empty(shape)
+        elif (out.shape != shape or out.dtype != x.dtype or out.device != x.device
+              or not out.is_contiguous()):
+            raise ValueError("Invalid MiniMax-H3 OutProj destination")
         status = library.h3_outproj(
             x.device.index, x.shape[0], x.data_ptr(), weight.data_ptr(), out.data_ptr(),
             torch.cuda.current_stream(x.device).cuda_stream,
