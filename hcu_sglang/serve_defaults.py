@@ -274,7 +274,6 @@ def _glm53_defaults(family, args):
         else:
             defaults.update(
                 SGLANG_USE_DEEPGEMM_MOE="1",
-                SGLANG_INT8_DEEPGEMM_ASM="1",
                 SGLANG_USE_LIGHTOP_PREFILL_DEQUANT="1",
                 SGLANG_REUSE_W8A8_INT8_EP_MOE_WORKSPACE="65536",
                 SGLANG_DSA_HCU_USE_LIGHTOP_DECODE_GATHER="1",
