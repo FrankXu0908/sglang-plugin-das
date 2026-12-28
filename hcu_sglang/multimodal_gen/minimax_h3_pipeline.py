@@ -1,11 +1,14 @@
 import ctypes as C
 import os
+import threading
+import weakref
 from functools import lru_cache
 
 import torch
 
 from hcu_sglang.multimodal_gen import minimax_h3_gemm as gemm
 
+_STREAM_LOCK = threading.Lock()
 _TILE = 256
 _P = C.c_void_p
 _I = C.c_int
@@ -41,16 +44,41 @@ def _check(code):
 
 @lru_cache(maxsize=None)
 def _qkv_pack_stream(rank):
-    return torch.cuda.Stream(device=rank, priority=-1)
+    hip = C.CDLL("libamdhip64.so")
+    count = torch.cuda.get_device_properties(rank).multi_processor_count
+    words = (count + 31) // 32
+    mask = (C.c_uint32 * words)(*([0xFFFFFFFF] * words))
+    mask[-1] >>= words * 32 - count
+    handle = _P()
+    destroy = hip.hipStreamDestroy
+    _check(hip.duExtStreamCreateWithCUMask(C.byref(handle), words, mask, 1))
+    try:
+        stream = torch.cuda.ExternalStream(handle.value, device=rank)
+        weakref.finalize(stream, destroy, handle)
+    except Exception:
+        destroy(handle)
+        raise
+    return stream
+
+
+def _queue_id(hip, stream):
+    queue = C.c_uint64()
+    _check(hip.duStreamGetHwQueue(_P(stream.cuda_stream), C.byref(queue)))
+    return queue.value
 
 
 class Pipeline:
     def __init__(self, ws, kernel):
         self.hip, self.kernel = kernel
         self.main = torch.cuda.current_stream()
-        self.aux = _qkv_pack_stream(ws.rank)
+        with _STREAM_LOCK:
+            self.aux = _qkv_pack_stream(ws.rank)
         self.begin = torch.cuda.Event()
         self.end = torch.cuda.Event()
+        self.begin.record(self.main)
+        self.end.record(self.aux)
+        if self.aux.priority != 0 or _queue_id(self.hip, self.main) == _queue_id(self.hip, self.aux):
+            raise RuntimeError("QKV packing requires a separate normal-priority hardware queue")
         self.ready = torch.empty((32768 // _TILE, 16), device=self.main.device, dtype=torch.int32)
         ws.lib.h3_ipc_qpack_ready.argtypes = [_P] * 8 + [_I, _I, C.c_float, _P, _E, _I, _P]
 

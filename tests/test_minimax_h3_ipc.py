@@ -137,6 +137,7 @@ class H3IPCTests(unittest.TestCase):
     def test_pipeline_disagreement_vetoes_before_ipc(self):
         ws, layers, kw = self._stack(2)
         ws.pipeline = object()
+        ws.pipeline_checked = True
         x = torch.empty(9456, 1)
         with patch.object(ipc.pipeline, "enabled", return_value=True), patch.object(
             ipc, "_agree", return_value=False
@@ -146,6 +147,23 @@ class H3IPCTests(unittest.TestCase):
             vote.assert_called_once_with(ws.group, (2 << 32) | (1 << 24) | 9456)
         ws.reserve.assert_not_called()
         ws.forward.assert_not_called()
+
+    def test_queue_failure_votes_for_original_ipc_once_per_request(self):
+        for error in (AttributeError("duStreamGetHwQueue"), RuntimeError("shared queue")):
+            ws, layers, kw = self._stack(2)
+            x = torch.empty(9456, 1)
+            with patch.object(ipc.pipeline, "enabled", return_value=True), patch.object(
+                ipc.pipeline, "load_kernel", return_value=object()
+            ), patch.object(ipc.pipeline, "Pipeline", side_effect=error) as create, patch.object(
+                ipc, "_agree", return_value=True
+            ) as vote, self.assertLogs(ipc._LOG, level="WARNING"):
+                for _ in range(2):
+                    for layer in layers:
+                        self.assertIs(ipc.try_block(layer, x, kw), x)
+                create.assert_called_once()
+                self.assertEqual(vote.call_count, 2)
+                vote.assert_called_with(ws.group, (2 << 32) | 9456)
+            self.assertFalse(ws.use_qkv_pipeline)
 
     def test_missing_ready_kernel_keeps_original_ipc(self):
         ws, layers, kw = self._stack(2)

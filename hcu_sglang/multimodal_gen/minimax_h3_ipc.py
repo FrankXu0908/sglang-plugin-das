@@ -106,6 +106,7 @@ class _Workspace:
         self.views = []
         self.blocks = 0
         self.pipeline = None
+        self.pipeline_checked = False
         self.use_qkv_pipeline = False
         self.started = False
 
@@ -437,10 +438,14 @@ def try_block(block, x, kw):
         if torch.cuda.current_stream().cuda_stream == workspace.stream:
             plan = _plan(workspace.stage, block, x, kw)
         use_qkv = pipeline.enabled(plan, x.shape[0], workspace.lib) if plan else False
-        if use_qkv and workspace.pipeline is None:
+        if use_qkv and not workspace.pipeline_checked:
+            workspace.pipeline_checked = True
             kernel = pipeline.load_kernel(workspace.rank)
             if kernel is not None:
-                workspace.pipeline = pipeline.Pipeline(workspace, kernel)
+                try:
+                    workspace.pipeline = pipeline.Pipeline(workspace, kernel)
+                except (AttributeError, OSError, RuntimeError) as exc:
+                    _LOG.warning("MiniMax-H3 QKV pipeline unavailable on rank %d: %s", workspace.rank, exc)
         workspace.use_qkv_pipeline = use_qkv and workspace.pipeline is not None
         key = (len(plan) << 32) | (workspace.use_qkv_pipeline << 24) | x.shape[0] if plan else 0
         workspace.bypass = not _agree(workspace.group, key)

@@ -1,3 +1,4 @@
+import ctypes as C
 import os
 import unittest
 from types import SimpleNamespace
@@ -40,13 +41,52 @@ class TestH3Pipeline(unittest.TestCase):
     def test_pack_stream_is_fixed_per_device(self):
         pipeline._qkv_pack_stream.cache_clear()
         self.addCleanup(pipeline._qkv_pack_stream.cache_clear)
-        with patch.object(torch.cuda, "Stream", side_effect=[object(), object()]) as create:
-            first = pipeline._qkv_pack_stream(0)
-            self.assertIs(pipeline._qkv_pack_stream(0), first)
-            create.assert_called_once_with(device=0, priority=-1)
-            self.assertIsNot(pipeline._qkv_pack_stream(1), first)
-            self.assertIs(pipeline._qkv_pack_stream(0), first)
-            self.assertEqual(create.call_count, 2)
+        hip = Mock()
+        streams = [Mock(), Mock()]
+        props = [SimpleNamespace(multi_processor_count=n) for n in (80, 64)]
+
+        def create(handle, words, mask, flags):
+            self.assertEqual(flags, 1)
+            self.assertEqual(words, len(mask))
+            self.assertEqual(list(mask), [0xFFFFFFFF] * 2 + ([0xFFFF] if words == 3 else []))
+            C.cast(handle, C.POINTER(C.c_void_p))[0] = words
+            return 0
+
+        hip.duExtStreamCreateWithCUMask.side_effect = create
+        with patch.object(pipeline.C, "CDLL", return_value=hip), patch.object(
+            torch.cuda, "get_device_properties", side_effect=props
+        ), patch.object(torch.cuda, "ExternalStream", side_effect=streams) as wrap:
+            for rank, stream in enumerate(streams):
+                self.assertIs(pipeline._qkv_pack_stream(rank), stream)
+                wrap.assert_called_with(3 - rank, device=rank)
+            self.assertIs(pipeline._qkv_pack_stream(0), streams[0])
+            self.assertEqual(wrap.call_count, 2)
+
+    def test_stream_handle_released_on_wrap_failure(self):
+        hip = Mock()
+        hip.duExtStreamCreateWithCUMask.return_value = 0
+        with patch.object(pipeline.C, "CDLL", return_value=hip), patch.object(
+            torch.cuda, "get_device_properties", return_value=SimpleNamespace(multi_processor_count=80)
+        ), patch.object(torch.cuda, "ExternalStream", side_effect=RuntimeError("wrap")):
+            with self.assertRaisesRegex(RuntimeError, "wrap"):
+                pipeline._qkv_pack_stream(3)
+            hip.hipStreamDestroy.assert_called_once()
+
+    def test_reject_shared_unverified_or_high_priority_queue(self):
+        main = SimpleNamespace(cuda_stream=0)
+        aux = SimpleNamespace(cuda_stream=123, priority=0)
+        ws = SimpleNamespace(rank=0)
+        hip = Mock()
+        with patch.object(torch.cuda, "current_stream", return_value=main), patch.object(
+            pipeline, "_qkv_pack_stream", return_value=aux
+        ), patch.object(torch.cuda, "Event"):
+            for status in (0, 3):
+                hip.duStreamGetHwQueue.return_value = status
+                with self.assertRaisesRegex(RuntimeError, "hardware queue" if status == 0 else "HIP error"):
+                    pipeline.Pipeline(ws, (hip, None))
+            aux.priority = -1
+            with self.assertRaisesRegex(RuntimeError, "normal-priority"):
+                pipeline.Pipeline(ws, (hip, None))
 
     def test_only_qkv_symbol_required(self):
         hip = Mock()
@@ -127,7 +167,11 @@ class TestH3Pipeline(unittest.TestCase):
         kernel = pipeline.load_kernel(rank)
         self.assertIsNotNone(kernel)
         with torch.cuda.stream(torch.cuda.Stream()):
-            pipe = pipeline.Pipeline(SimpleNamespace(lib=self.lib, rank=rank), kernel)
+            ws = SimpleNamespace(lib=self.lib, rank=rank)
+            pipe = pipeline.Pipeline(ws, kernel)
+            self.assertEqual(pipe.aux.priority, 0)
+            self.assertNotEqual(pipeline._queue_id(pipe.hip, pipe.main), pipeline._queue_id(pipe.hip, pipe.aux))
+            self.assertIs(pipeline.Pipeline(ws, kernel).aux, pipe.aux)
             width, depth = pipeline.gemm._SHAPES["qkv"]
             weight = torch.randn(width, depth, device="cuda", dtype=torch.bfloat16)
             for n in (27296, 1040, 1025, 9457, 32767):
