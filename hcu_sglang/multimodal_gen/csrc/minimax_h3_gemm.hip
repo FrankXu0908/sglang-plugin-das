@@ -116,18 +116,24 @@ __device__ __forceinline__ void preload(Panel a, Panel b) {
     tl::cp_async_commit();
 }
 
-template <int N, int K, int Lda = K>
+template <int N, int K, int Lda = K, int TailPanel = 0>
 __device__ __forceinline__ void gemm(
     const bfloat16_t* __restrict__ x, const bfloat16_t* __restrict__ w,
     bfloat16_t* __restrict__ y, int rows) {
     static_assert(N % Tile == 0 && K % (2 * BlockK) == 0 && Lda >= K);
     constexpr int Stages = K / BlockK;
     extern __shared__ __align__(1024) bfloat16_t lds[];
-    const dim3 tile = tl::rasterization2DRow<5>();
+    dim3 tile = tl::rasterization2DRow<5>();
+    if constexpr (TailPanel != 0) {
+        if (rows & 15)
+            tile = tl::rasterization2DRow<TailPanel>();
+    }
     int tid = threadIdx.x;
     unsigned wave = __builtin_amdgcn_readfirstlane(unsigned(tid)) >> 6;
     unsigned base = wave * 1024u | ((wave & 1u) << 17);
     Panel a{tl::make_wave_buffer_resource<BufferStrideBits>(x, 0xfffffffcu), int(tile.y), rows, base};
+    int lane_row = (tid >> 6) * 2 + ((tid >> 2) & 1);
+    a.rows += 15 - lane_row;
     Panel b{tl::make_wave_buffer_resource<BufferStrideBits>(w, 0xfffffffcu), int(tile.x), N, base + 2 * StageBytes};
     float32x4 c[32] = {};
     Fragments f[2];
@@ -150,14 +156,15 @@ __device__ __forceinline__ void gemm(
     step<K, Lda, 0, true>(c, f, lds, a, b, 0);
     mma<0, 64>(c, f[1]);
 
+    const auto dst = tl::make_wave_buffer_resource(y, unsigned(rows) * N * sizeof(bfloat16_t));
     #pragma unroll
     for (int i = 0; i < 128; ++i) {
         int group = tile.y * 16 + ((tid >> 6) & 3) * 4 + (i >> 5);
         int row = group * 16 + (i & 3) * 4 + ((tid & 63) >> 4);
         int col = tile.x * Tile + (tid >> 8) * 128 + ((i & 31) >> 2) * 16 + (tid & 15);
         auto value = tl::bit_cast<tl::thread_buffer<unsigned short, 1>>(bfloat16_t(c[i / 4][i & 3]));
-        tl::hcu_buffer_store<unsigned short, 1, true>(
-            value, reinterpret_cast<unsigned short*>(y), row * N + col, group < (rows >> 4), rows * N);
+        tl::hcu_buffer_store_impl<unsigned short, 1>(
+            value, dst, (row * N + col) * sizeof(bfloat16_t), 0);
     }
 }
 }
@@ -184,25 +191,20 @@ extern "C" __global__ void __launch_bounds__(512) minimax_h3_fc2_strided(
 
 extern "C" __global__ void __launch_bounds__(512) minimax_h3_fc1_single(
     const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
-    gemm<28672, 5376>(x, w, y, rows);
+    gemm<28672, 5376, 5376, 7>(x, w, y, rows);
 }
 
 extern "C" __global__ void __launch_bounds__(512) minimax_h3_qkv_single(
     const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
-    gemm<21504, 5376>(x, w, y, rows);
+    gemm<21504, 5376, 5376, 7>(x, w, y, rows);
 }
 
 extern "C" __global__ void __launch_bounds__(512) minimax_h3_fc2_single(
     const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
-    gemm<5376, 14336>(x, w, y, rows);
+    gemm<5376, 14336, 14336, 3>(x, w, y, rows);
 }
 
 extern "C" __global__ void __launch_bounds__(512) minimax_h3_fc2_single_strided(
     const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
-    gemm<5376, 14336, 28672>(x, w, y, rows);
-}
-
-extern "C" __global__ void __launch_bounds__(512) minimax_h3_outproj_single(
-    const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
-    gemm<5376, 7168>(x, w, y, rows);
+    gemm<5376, 14336, 28672, 3>(x, w, y, rows);
 }

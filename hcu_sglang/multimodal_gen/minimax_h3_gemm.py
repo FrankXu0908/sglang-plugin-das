@@ -20,7 +20,6 @@ _SINGLE_SHAPES = {
     "qkv": (21504, 5376),
     "fc1": (28672, 5376),
     "fc2": (5376, 14336),
-    "outproj": (5376, 7168),
 }
 _FLAGS = (
     "-O3", "-c", "--offload-arch=gfx936", "--genco", "--no-gpu-bundle-output", "-std=c++17",
@@ -114,7 +113,6 @@ def try_gemm(projection, x, weight, bias, *, out=None):
         or torch.compiler.is_compiling()
         or x.ndim != 2
         or not 1024 <= x.shape[0] <= max_rows
-        or x.shape[0] % 16
         or x.shape[1] != k
         or weight.shape != shape
         or x.dtype != torch.bfloat16

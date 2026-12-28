@@ -95,30 +95,65 @@ class TestMiniMaxH3Gemm(unittest.TestCase):
             self.skipTest("requires gfx936 and aicc")
         if importlib.util.find_spec("tilelang") is None:
             self.skipTest("requires TileLang HCU")
-        from hcu_sglang.multimodal_gen import minimax_h3_outproj
-
         opts = {"device": "cuda", "dtype": torch.bfloat16}
         with torch.cuda.stream(torch.cuda.Stream()):
             for name, (n, k) in gemm._SINGLE_SHAPES.items():
                 w = torch.randn(n, k, **opts)
                 x = torch.randn(1040, k * 2 if name == "fc2" else k, **opts)[:, :k]
-                if name == "outproj":
-                    out = minimax_h3_outproj.try_outproj(x, w, None)
-                else:
-                    out = gemm.try_gemm(name, x, w, None)
+                out = gemm.try_gemm(name, x, w, None)
                 self.assertIsNotNone(out)
                 ref = torch.nn.functional.linear(x, w)
                 self.assertTrue(torch.equal(out.view(torch.int16), ref.view(torch.int16)), name)
-                if name == "outproj":
-                    dest = torch.empty_like(out)
-                    self.assertIs(minimax_h3_outproj.try_outproj(x, w, None, out=dest), dest)
-                    self.assertTrue(torch.equal(dest.view(torch.int16), ref.view(torch.int16)))
                 if name == "fc2":
                     dense = gemm.try_gemm(name, x.contiguous(), w, None)
                     self.assertTrue(torch.equal(dense.view(torch.int16), ref.view(torch.int16)))
-                self.assertIsNone(gemm.try_gemm(name, x[:-1], w, None))
+                self.assertIsNone(gemm.try_gemm(name, x[:1023], w, None))
                 self.assertIsNone(gemm.try_gemm(name, x, w, w[:, 0]))
                 del out, ref, w, x
+
+    @unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), "requires HIP")
+    @torch.no_grad()
+    def test_projection_tails_and_output_guards(self):
+        if not gemm._supported_device(0) or not shutil.which("aicc") or not importlib.util.find_spec("tilelang"):
+            self.skipTest("requires gfx936, aicc and TileLang HCU")
+        opts = {"device": "cuda", "dtype": torch.bfloat16}
+        with torch.cuda.stream(torch.cuda.Stream()):
+            for tp, shapes in ((1, gemm._SINGLE_SHAPES), (2, gemm._SHAPES)):
+                self.assertEqual(set(shapes), {"qkv", "fc1", "fc2"})
+                for name, (n, k) in shapes.items():
+                    weight = torch.randn(n, k, **opts)
+                    for rows in (1025, 1031, 1032, 1039, 1279, 1281, 9457, 13656):
+                        with self.subTest(tp=tp, name=name, rows=rows):
+                            stride = 2 * k if name == "fc2" else k
+                            x = torch.randn(rows, stride, **opts)[:, :k]
+                            guarded = torch.full((rows + 512, n), -1.5, **opts)
+                            dest = guarded[256:-256]
+                            self.assertIs(gemm.try_gemm(name, x, weight, None, out=dest), dest)
+                            ref = torch.nn.functional.linear(x, weight)
+                            self.assertTrue(torch.equal(dest.view(torch.int16), ref.view(torch.int16)))
+                            self.assertTrue((guarded[:256] == -1.5).all().item())
+                            self.assertTrue((guarded[-256:] == -1.5).all().item())
+                            if name == "fc2":
+                                dense = gemm.try_gemm(name, x.contiguous(), weight, None)
+                                self.assertTrue(torch.equal(dense.view(torch.int16), ref.view(torch.int16)))
+                            del dest, guarded, x, ref
+                    del weight
+
+    def test_tp1_outproj_uses_original_linear(self):
+        from hcu_sglang.multimodal_gen import minimax_h3_outproj
+
+        weight = torch.empty((5376, 7168), device="meta", dtype=torch.bfloat16)
+        x = torch.empty((13648, 7168), device="meta", dtype=torch.bfloat16)
+        layer = SimpleNamespace(weight=weight, _hcu_minimax_h3_outproj=True)
+        original = Mock(return_value="framework")
+        method = object()
+        self.assertIsNone(gemm.try_gemm("outproj", x, weight, None))
+        with patch.object(gemm, "try_gemm") as custom, patch.object(minimax_h3_outproj, "_load_library") as lib:
+            result = minimax_h3.around_unquantized_linear_apply(original, method, layer, x)
+            self.assertEqual(result, "framework")
+            original.assert_called_once_with(method, layer, x, None)
+            custom.assert_not_called()
+            lib.assert_not_called()
 
     def test_missing_toolchain_is_cached(self):
         gemm._load_kernels.cache_clear()
@@ -156,14 +191,14 @@ class TestMiniMaxH3Gemm(unittest.TestCase):
                 self.assertIsNone(gemm.try_gemm("qkv", x[:9456], w, w[:, 0]))
                 self.assertIsNone(gemm.try_gemm("qkv", x[:9456].T.contiguous().T, w, None))
                 self.assertIsNone(gemm.try_gemm("qkv", x.flatten()[1:1 + 9456 * 5376].view(9456, 5376), w, None))
-                for rows in (1008, 9457, 32784):
+                for rows in (1008, 32769, 32784):
                     self.assertIsNone(gemm.try_gemm("qkv", x[:rows], w, None))
                 with torch.enable_grad():
                     self.assertIsNone(gemm.try_gemm("qkv", x[:9456], w, None))
                 with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
                     self.assertIsNone(gemm.try_gemm("qkv", x[:9456], w, None))
                 load.assert_not_called()
-            for rows in (32768, 27296, 18384, 9456, 1040, 1024):
+            for rows in (32768, 27296, 18384, 9457, 9456, 1040, 1024):
                 with self.subTest(rows=rows):
                     actual = gemm.try_gemm("qkv", x[:rows], w, None)
                     self.assertIsNotNone(actual)
@@ -190,7 +225,7 @@ class TestMiniMaxH3Gemm(unittest.TestCase):
                 invalid = torch.empty(1040, 7184, **opts)[:, :7168]
                 self.assertIsNone(gemm.try_gemm("fc2", invalid, fc2, None))
                 load.assert_not_called()
-            for rows in (9456, 1040, 1024):
+            for rows in (9456, 9455, 1040, 1024):
                 with self.subTest(rows=rows):
                     hidden = gemm.try_gemm("fc1", x[:rows], fc1, None)
                     expected = torch.nn.functional.linear(x[:rows], fc1)
