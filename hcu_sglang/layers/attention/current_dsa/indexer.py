@@ -141,6 +141,12 @@ def _lightop_ragged_mqa_key(k: torch.Tensor) -> torch.Tensor:
     return k
 
 
+def _limit_hcu_mqa_budget(budget_bytes: int, free: int, total: int) -> int:
+    if total <= 64 * 1024**3 or free < 8 * 1024**3:
+        return min(budget_bytes, 512 * 1024**2)
+    return budget_bytes
+
+
 def _hcu_mqa_logits(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -1843,14 +1849,22 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         budget_bytes = mqa_logits_budget_bytes(
             device_index=device_index, allow_sync=True, include_reusable_cache=True
         )
+        if _is_hcu:
+            free, total = torch.cuda.mem_get_info(device_index)
+            limited = _limit_hcu_mqa_budget(budget_bytes, free, total)
+            if limited < budget_bytes:
+                budget_bytes = limited
+                logger.info(
+                    "HCU MQA logits capped at 512 MiB on device %d (free=%d, total=%d)",
+                    device_index, free, total,
+                )
         self._mqa_logits_budget_bytes[device_index] = budget_bytes
         return budget_bytes
 
     def _legacy_mqa_logits_chunk_decision(
         self, num_q: int, num_k: int, device_index: int
     ) -> Optional[Tuple[bool, int]]:
-        """An explicitly configured legacy GiB budget takes precedence over the
-        fraction-based policy, including its cached/static headroom limit."""
+        """Use the configured GiB budget subject to HCU memory and retry limits."""
         budget_gb = envs.SGLANG_NSA_MQA_LOGITS_MEMORY_BUDGET_GB.get()
         if budget_gb is None:
             return None
@@ -1863,15 +1877,26 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         configured_budget_bytes = int(budget_gb * (1024**3))
         if configured_budget_bytes <= 0:
             raise ValueError("SGLANG_NSA_MQA_LOGITS_MEMORY_BUDGET_GB is too small")
+        if _is_hcu:
+            configured_budget_bytes = min(
+                configured_budget_bytes,
+                self._mqa_logits_budget_bytes.get(device_index, configured_budget_bytes),
+            )
         logits_bytes = num_q * num_k * MQA_LOGITS_BYTES_PER_ELEM
         if (
             num_q * num_k < self._MQA_LOGITS_STATIC_SKIP_ELEMS
             and logits_bytes <= configured_budget_bytes
         ):
             return False, configured_budget_bytes
+        if _is_hcu and (get_is_capture_mode() or torch.cuda.is_current_stream_capturing()):
+            return logits_bytes > configured_budget_bytes, configured_budget_bytes
         free_mem, total_mem = mqa_logits_free_mem_bytes(
             device_index, include_reusable_cache=True
         )
+        if _is_hcu:
+            configured_budget_bytes = _limit_hcu_mqa_budget(
+                configured_budget_bytes, free_mem, total_mem
+            )
         logits_budget_bytes = max(
             1,
             min(
@@ -2010,6 +2035,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 ),
                 rocm=_is_hip,
             )
+            if _is_hcu and not logits_budget_bytes:
+                logits_budget_bytes = self._mqa_logits_budget_bytes.get(device_index, 0)
+                need_chunk = (
+                    logits_budget_bytes > 0
+                    and q_offset * k_offset * MQA_LOGITS_BYTES_PER_ELEM > logits_budget_bytes
+                )
 
         align_mqa_requests = (
             _is_hcu
@@ -2042,30 +2073,51 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if group_slices:
             assert group_slices[-1][1] == q_offset
 
+        def hcu_logits(start, end, k_start, k_end, chunk_ks, chunk_ke):
+            nonlocal logits_budget_bytes
+            try:
+                if use_bf16_index_cache:
+                    kv = kv_bf16[k_start:k_end]
+                    scale = None
+                    gates = weights[start:end].to(torch.float32)
+                else:
+                    kv, scale = kv_fp8
+                    if group_slices:
+                        kv = kv[k_start:k_end]
+                        scale = scale[k_start:k_end]
+                        if scale.data_ptr() % 16:
+                            scale = scale.clone()
+                    gates = weights[start:end]
+                return _hcu_mqa_logits(
+                    q_fp8[start:end], kv, gates, chunk_ks, chunk_ke,
+                    kv_scale=scale, clean_logit=not align_mqa_requests,
+                )
+            except torch.OutOfMemoryError:
+                if (
+                    end - start <= 1
+                    or k_end <= k_start
+                    or get_is_capture_mode()
+                    or torch.cuda.is_current_stream_capturing()
+                ):
+                    raise
+
+            torch.cuda.empty_cache()
+            row_bytes = (k_end - k_start) * MQA_LOGITS_BYTES_PER_ELEM
+            failed_bytes = (end - start) * row_bytes
+            logits_budget_bytes = min(logits_budget_bytes or failed_bytes, failed_bytes) // 2
+            self._mqa_logits_budget_bytes[device_index] = logits_budget_bytes
+            logger.warning(
+                "HCU MQA logits OOM on device %d at Q[%d:%d], K[%d:%d]; "
+                "retrying with %d bytes",
+                device_index, start, end, k_start, k_end, logits_budget_bytes,
+            )
+            return None
+
         if not need_chunk and not group_slices:
             assert q_fp8[:q_offset].shape[0] != 0
             with self._with_real_sm_count():
-                if use_bf16_index_cache:
-                    logits = _hcu_mqa_logits(
-                        q_fp8[:q_offset],
-                        kv_bf16,
-                        weights[:q_offset].to(torch.float32),
-                        ks,
-                        ke,
-                        kv_scale=None,
-                        clean_logit=not align_mqa_requests,
-                    )
-                elif _is_hcu:
-                    kv, scale = kv_fp8
-                    logits = _hcu_mqa_logits(
-                        q_fp8[:q_offset],
-                        kv,
-                        weights[:q_offset],
-                        ks,
-                        ke,
-                        kv_scale=scale,
-                        clean_logit=not align_mqa_requests,
-                    )
+                if _is_hcu:
+                    logits = hcu_logits(0, q_offset, 0, k_offset, ks, ke)
                 elif _is_hip:
                     from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 
@@ -2104,13 +2156,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         ke,
                         clean_logits=False,
                     )
-            assert logits.shape[0] == len(seq_lens_expanded)
-            assert logits.shape[1] == k_offset
-
-            self._mask_init_and_local_tokens(logits, seq_lens_expanded, ks)
-            raw_topk_result = metadata.topk_transform(logits, self.index_topk, ks=ks)
-            topk_result[:q_offset] = raw_topk_result
-            return topk_result
+            if logits is not None:
+                assert logits.shape[0] == len(seq_lens_expanded)
+                assert logits.shape[1] == k_offset
+                self._mask_init_and_local_tokens(logits, seq_lens_expanded, ks)
+                raw_topk_result = metadata.topk_transform(logits, self.index_topk, ks=ks)
+                topk_result[:q_offset] = raw_topk_result
+                return topk_result
 
         global_topk_offset = metadata.attn_metadata.topk_indices_offset
         cu_seqlens_q_full = None
@@ -2126,39 +2178,28 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
 
         slices = group_slices or ((0, q_offset, 0, k_offset),)
-        for start, end, k_start, k_end in iter_mqa_chunks(
+        chunks = iter_mqa_chunks(
             slices, logits_budget_bytes, MQA_LOGITS_BYTES_PER_ELEM
-        ):
+        )
+        while (chunk := next(chunks, None)) is not None:
+            start, end, k_start, k_end = chunk
             chunk_ks = ks[start:end] - k_start if group_slices else ks[start:end]
             chunk_ke = ke[start:end] - k_start if group_slices else ke[start:end]
 
             with self._with_real_sm_count():
-                if use_bf16_index_cache:
-                    logits_chunk = _hcu_mqa_logits(
-                        q_fp8[start:end],
-                        kv_bf16[k_start:k_end],
-                        weights[start:end].to(torch.float32),
-                        chunk_ks,
-                        chunk_ke,
-                        kv_scale=None,
-                        clean_logit=not align_mqa_requests,
+                if _is_hcu:
+                    logits_chunk = hcu_logits(
+                        start, end, k_start, k_end, chunk_ks, chunk_ke
                     )
-                elif _is_hcu:
-                    kv, scale = kv_fp8
-                    if group_slices:
-                        kv = kv[k_start:k_end]
-                        scale = scale[k_start:k_end]
-                        if scale.data_ptr() % 16:
-                            scale = scale.clone()
-                    logits_chunk = _hcu_mqa_logits(
-                        q_fp8[start:end],
-                        kv,
-                        weights[start:end],
-                        chunk_ks,
-                        chunk_ke,
-                        kv_scale=scale,
-                        clean_logit=not align_mqa_requests,
-                    )
+                    if logits_chunk is None:
+                        slices = tuple(
+                            (max(start, q0), q1, k0, k1)
+                            for q0, q1, k0, k1 in slices if q1 > start
+                        )
+                        chunks = iter_mqa_chunks(
+                            slices, logits_budget_bytes, MQA_LOGITS_BYTES_PER_ELEM
+                        )
+                        continue
                 elif _is_hip:
                     from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 
@@ -2220,8 +2261,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 topk_indices_offset_override=topk_offset_chunk,
             )
             topk_result[start:end] = raw_topk_chunk
-            if align_mqa_requests:
-                del logits_chunk
+            del logits_chunk, raw_topk_chunk
 
         if align_mqa_requests and group_slices and not _HCU_MQA_REQUEST_SPLIT_LOGGED:
             logger.info(
