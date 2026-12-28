@@ -16,6 +16,12 @@ from hcu_sglang.utils.detection import get_gcn_arch
 
 
 _SHAPES = {"qkv": (10752, 5376), "fc1": (14336, 5376), "fc2": (5376, 7168)}
+_SINGLE_SHAPES = {
+    "qkv": (21504, 5376),
+    "fc1": (28672, 5376),
+    "fc2": (5376, 14336),
+    "outproj": (5376, 7168),
+}
 _FLAGS = (
     "-O3", "-c", "--offload-arch=gfx936", "--genco", "--no-gpu-bundle-output", "-std=c++17",
     "-mllvm=-enable-latency-hack=true",
@@ -75,7 +81,8 @@ def _load_kernels(device_index):
         if status:
             raise OSError(f"hipModuleLoad returned {status}")
         kernels = {}
-        for name in (*_SHAPES, "fc2_strided"):
+        single = tuple(name + "_single" for name in _SINGLE_SHAPES)
+        for name in (*_SHAPES, "fc2_strided", *single, "fc2_single_strided"):
             kernel = ctypes.c_void_p()
             symbol = f"minimax_h3_{name}".encode()
             status = hip.hipModuleGetFunction(ctypes.byref(kernel), module, symbol)
@@ -95,16 +102,18 @@ def _supported_device(index):
 
 
 def try_gemm(projection, x, weight, bias, *, out=None):
-    shape = _SHAPES.get(projection)
+    single = weight.shape == _SINGLE_SHAPES.get(projection)
+    shape = _SINGLE_SHAPES[projection] if single else _SHAPES.get(projection)
     if shape is None:
         return None
     n, k = shape
+    max_rows = 65536 if single else 32768
     if (
         bias is not None
         or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
         or x.ndim != 2
-        or not 1024 <= x.shape[0] <= 32768
+        or not 1024 <= x.shape[0] <= max_rows
         or x.shape[0] % 16
         or x.shape[1] != k
         or weight.shape != shape
@@ -117,10 +126,12 @@ def try_gemm(projection, x, weight, bias, *, out=None):
         or (x.data_ptr() | weight.data_ptr()) & 15
     ):
         return None
+    if single:
+        projection += "_single"
     if not x.is_contiguous():
-        if projection != "fc2" or x.stride() != (2 * k, 1):
+        if projection not in ("fc2", "fc2_single") or x.stride() != (2 * k, 1):
             return None
-        projection = "fc2_strided"
+        projection += "_strided"
     with torch.cuda.device(x.device):
         if torch.cuda.is_current_stream_capturing():
             return None

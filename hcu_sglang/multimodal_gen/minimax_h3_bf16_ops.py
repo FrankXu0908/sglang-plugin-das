@@ -22,8 +22,12 @@ def _library():
     lib.h3_adaln.argtypes = [ptr] * 8 + [integer, integer, scalar, ptr]
     lib.h3_gate.argtypes = [ptr] * 4 + [integer, integer, ptr]
     lib.h3_swiglu.argtypes = [ptr, integer, ptr]
+    if hasattr(lib, "h3_swiglu_single"):
+        lib.h3_swiglu_single.argtypes = [ptr, integer, ptr]
     lib.h3_qpack.argtypes = [ptr] * 8 + [integer, scalar, ptr]
     lib.h3_merge.argtypes = [ptr, ptr, integer, ptr]
+    if hasattr(lib, "h3_qk_single"):
+        lib.h3_qk_single.argtypes = [ptr] * 6 + [integer, scalar, ptr]
     return lib
 
 
@@ -125,11 +129,38 @@ def around_gate(original, x, gate, other, indices):
 
 
 def around_swiglu(original, hidden, *, reuse_input):
-    if not reuse_input or not _eligible(hidden) or hidden.shape[1] != 14336:
+    if not reuse_input or not _eligible(hidden) or hidden.shape[1] not in (14336, 28672):
         return original(hidden, reuse_input=reuse_input)
-    _launch(_library().h3_swiglu, (hidden,), hidden.shape[0])
+    kernel = _library().h3_swiglu
+    if hidden.shape[1] == 28672:
+        kernel = getattr(_library(), "h3_swiglu_single", None)
+    if kernel is None:
+        return original(hidden, reuse_input=reuse_input)
+    _launch(kernel, (hidden,), hidden.shape[0])
     torch.autograd.graph.increment_version(hidden)
-    return hidden[:, :7168]
+    return hidden[:, :hidden.shape[1] // 2]
+
+
+def _qknorm_rope_single(x, q, k, v, q_weight, k_weight, cos_sin_cache, positions, eps):
+    n, device = x.shape[0], x.device
+    kernel = getattr(_library(), "h3_qk_single", None)
+    if (
+        kernel is None
+        or not all(_bf16(t, device, (n, 56, 128)) and t.stride() == (21504, 128, 1)
+                   for t in (q, k, v))
+        or k.data_ptr() != q.data_ptr() + 56 * 128 * 2
+        or v.data_ptr() != k.data_ptr() + 56 * 128 * 2
+        or not all(_bf16(t, device, (128,)) and t.is_contiguous()
+                   for t in (q_weight, k_weight))
+        or not _bf16(cos_sin_cache, device, (n, 96))
+        or not cos_sin_cache.is_contiguous()
+        or not _indices(positions, x)
+        or not isinstance(eps, float)
+    ):
+        return False
+    _launch(kernel, (q, k, q_weight, k_weight, cos_sin_cache, positions), n, eps)
+    torch.autograd.graph.increment_version((q, k))
+    return True
 
 
 def _pack(x, q, k, v, wq, wk, cache, positions, eps):
@@ -165,7 +196,7 @@ def _merge(parts):
 def try_attend(attention, x, q, k, v, *, rope_cache, cu_seqlens, cu_seqlens_host,
                max_seqlen, subblock_sparse_query_block_mask, ulysses_active, ring_active):
     if (
-        not ulysses_active or ring_active or rope_cache is None
+        ring_active or rope_cache is None
         or subblock_sparse_query_block_mask is not None
         or not _eligible(x) or x.shape[1] != _WIDTH
     ):
@@ -176,13 +207,28 @@ def try_attend(attention, x, q, k, v, *, rope_cache, cu_seqlens, cu_seqlens_host
     if (
         not attention.prefix.startswith("blocks.")
         or attention._attention_backend_enum is not dit.AttentionBackendEnum.FA
-        or attention._attention_impl is None
         or attention.bcg_breakpoint and dit.is_in_breakable_cuda_graph()
+    ):
+        return None
+    n = x.shape[0]
+    if not ulysses_active:
+        if attention.tp_size != 1 or not _qknorm_rope_single(
+            x, q, k, v, attention.q_norm.weight, attention.k_norm.weight,
+            *rope_cache, attention.q_norm.eps,
+        ):
+            return None
+        out = dit._minimax_h3_attention_core_impl(
+            attention, q, k, v, cu_seqlens=cu_seqlens, cu_seqlens_host=cu_seqlens_host,
+            max_seqlen=max_seqlen, ulysses_active=False, ring_active=False,
+        )
+        return out.reshape(n, 56 * 128)
+    if (
+        not attention._use_fused_qknorm_rope
+        or attention._attention_impl is None
         or dit.envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS not in (-1, 0, 1)
         or usp.get_ulysses_parallel_world_size() != 4
     ):
         return None
-    n = x.shape[0]
     packed = _pack(
         x, q, k, v, attention.q_norm.weight, attention.k_norm.weight,
         *rope_cache, attention.q_norm.eps,

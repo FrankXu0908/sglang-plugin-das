@@ -181,3 +181,28 @@ extern "C" __global__ void __launch_bounds__(512) minimax_h3_fc2_strided(
     const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
     gemm<5376, 7168, 14336>(x, w, y, rows);
 }
+
+extern "C" __global__ void __launch_bounds__(512) minimax_h3_fc1_single(
+    const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
+    gemm<28672, 5376>(x, w, y, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(512) minimax_h3_qkv_single(
+    const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
+    gemm<21504, 5376>(x, w, y, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(512) minimax_h3_fc2_single(
+    const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
+    gemm<5376, 14336>(x, w, y, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(512) minimax_h3_fc2_single_strided(
+    const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
+    gemm<5376, 14336, 28672>(x, w, y, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(512) minimax_h3_outproj_single(
+    const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
+    gemm<5376, 7168>(x, w, y, rows);
+}

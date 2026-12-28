@@ -8323,6 +8323,53 @@ L0 和导览检查通过。相同容器隐藏 GPU，目标分支运行 1021 项�
 
 每份请求的两种 IPC 配置都在每卡命中 2500 个主干块，SP、TP 各 5000 轮。组合版每卡 QKV、FC1、跨步长 FC2 各 2500 次，15 秒 OutProj 命中 2500 次。各时长三份 MP4 逐字节一致，解码的 124 帧和 362 帧以及 PCM 样本差异均为零。阶段日志使用主机计时，15 秒 RCCL 至 IPC 的阶段外时间由 7.8177 s 降至 0.1892 s，不能将总差值归为通信内核耗时。未在移除 #442 的提交候选上复测整片，也未验证并发、单卡崩溃和超时恢复。
 
+## 2026-12-28 MiniMax-H3 视频 VAE 的缩放残差
+
+在 SGLang 1.0.0 的视频 VAE ViT 解码块中，原 Triton 算子通过 `mul.rn.f32` 和 `=f,f,f` 控制乘法舍入。gfx936 上编译失败，错误为 `couldn't allocate output register for constraint 'f'`。插件在 `base_module.try_fused_scaled_residual_add_exact` 接入 `minimax_h3_vae_residual.py`。通过 HCU 的 `v_mul_f32` 和向量寄存器约束 `=v,v,v` 单独执行 FP32 乘法，随后加上残差。实测汇编为 `v_mul_f32`、`v_pk_add_f32`。Triton 在首次调用时编译。
+
+仅用于 gfx936、同卡连续张量、推理模式、FP16 或 BF16 激活及 FP32 缩放和残差。缩放向量长度等于激活最后一维，输出独立存储。图捕获、编译模式或布局不符时交由 VAE 的 PyTorch 表达式处理。非 HIP 或 CPU 输入沿用原函数。通过 `python -m unittest discover -s tests -p test_minimax_h3_vae_ownership.py -v` 检查回退和逐位一致性。
+
+### 单卡验证
+
+DTK 26.10、PyTorch HIP 2.13、BW1000、adapter-das `7368595`，在原实验版插件副本中替换三个 H3 Python 文件。T2VA 使用 FL2VA 配置和 BF16 Diffusers transformer，输入为 5 秒橘猫，1344×768、24 FPS、seed 42、2 步。启用 `--layerwise-offload-components text_encoder dit --dit-layerwise-resident-layers 16 --dit-layerwise-residency-lifetime permanent --dit-offload-prefetch-size 4 --layerwise-prefetch-size text_encoder=1 --layerwise-resident-layers text_encoder=0 --pin-cpu-memory true`。视频和音频 VAE 常驻。
+
+- 16 个 DiT 主干块、2 个 token_refiner 块常驻。主干预取 4 层，文本预取 1 层。单卡完整文本编码器和两份 VAE 张量分别占 48.09、5.20 和 0.56 GiB。启动后显存分配 32.87 GiB。去噪阶段全进程分配峰值 40.72 GiB，保留峰值 46.65 GiB。
+- 视频解码实际输入 `[1,1797,2048]`，FP16 激活，FP32 残差与缩放。14,112 次均命中，首个真实输出与 PyTorch 逐位相同。对照为同一请求在 28 个主干块常驻、预取 1 层、未锁页并使用 PyTorch 残差的版本。MP4 的 SHA-256 均为 `bb65e6a584b71793e8f6021970ba5840a3bdd7c1a957bc2abdcd168aa8b5d77a`，包含 124 帧和 AAC 音轨。
+- 另测 FP16、BF16 各四个形状，逐位一致。VAE 与插件注册共 16 项专项测试通过。首轮测试脚本的计数器变量冲突已修复，测量时加入阶段同步和首个真实输入对照。未验证其他卡型及长视频。
+
+## 2026-12-28 MiniMax-H3 单卡 Q/K RMSNorm 与 RoPE
+
+基于插件 `936347b` 和 adapter-das `7368595`，沿用 #435 的预编译库和 `H3_BF16_OPS`。在 gfx936 的 BF16 主干中，TP1、Ulysses1、Ring1、FA 路径通过 `MiniMaxH3Attention._attend` 分派。按 `[T,3,56,128]` 的 QKV 视图检查张量形状、行跨度、地址、缓存与索引。16 个线程处理一个头，复用原 `norm_rope` 的归约顺序及 BF16 舍入，原位更新 Q/K。前 96 维采用 NeoX 旋转，尾部 32 维保留归一化结果，V 保持原位。后续使用 SGLang 注意力核心和原始序列边界。
+
+通过 `bash packaging/build_h3_bf16_ops.sh` 构建。旧库缺少新符号、关闭 BF16 优化、布局不符、捕获和量化路径沿用原分派。单卡入口允许上游 JIT 探测失败。原 4 头实验开关继续优先。运行 `python -m unittest discover -s tests -p 'test_minimax_h3_bf16_ops.py' -v` 检查视图、缺符号回退和当 JIT 不可用时的分派。
+
+在 DTK 26.10、HIP PyTorch 2.13、SGLang 1.0.0 上验证。镜像 SHA-256 为 `a0a23061e3219205fe8dfd10f3bdafb701bebf59296ebd6f541f55ea1b3939e6`。对照库是原服务实际加载的 `qknorm_rope_128_96` JIT，SHA-256 为 `78e35632d9c768f778046a291b8be52f637bd06c84b5b805ff7a6ceda466f52b`。首版 HIP 库 SHA-256 为 `59aec1a84d1c13e6531feb5d181c94930dc245b847c3c6d1aecff5349ed154a4`。使用第 0 层真实归一化权重、随机 BF16 输入、随机 int64 位置，1、17、257 和 37824 行均与对照库逐位相同。每次恢复输入，交替预热 5 轮，再取 30 轮 GPU 事件中位数，37824 行由 7.729 ms 降至 2.019 ms。
+
+单卡 5 秒、124 帧、50 步服务请求中，上游 JIT 编译失败后，首个主干块实际调用 HIP 路径。该输入的 Q、K、V 逐位差异均为零。另在干净的插件代码副本上运行 BF16 算子、Q/K 派发和注册测试，共 22 项通过。逐位对照以受测输入和缓存的融合 JIT 为准，尚未验证 15 秒单卡输入和其他设备。
+
+## 2026-12-28 MiniMax-H3 单卡 BF16 GEMM 与 SwiGLU
+
+在上述单卡测试中，GPU trace 涵盖 82 次主干注意力和 331 次矩阵乘。按各流事件时长之和，FA 占 55.58%，FC1 占 12.94%，QKV 占 9.59%，FC2 占 7.88%，H2D 占 7.28%，OutProj 占 3.15%，SwiGLU 占 1.47%。搬运与计算重叠。该窗口包含排队中的 GPU 任务，各事件时长比例不能直接换算成端到端加速。
+
+在 `minimax_h3_gemm.hip` 中复用 #440 的算子模板，按权重形状选择 TP1 的投影特化。单卡 GEMM 支持 1024 至 65536 行且为 16 的倍数。保留原有精度、对齐、设备和图捕获检查。FC2 支持连续输入和原地 SwiGLU 的跨行视图。OutProj 复用原投影开关。`h3_bf16_ops.hip` 的 SwiGLU 增加 28672 列入口，返回前 14336 列的视图，行跨度仍为 28672。旧库缺少符号时由框架处理。
+
+首层真实权重、随机 BF16 输入，M 为 37824。原始与特化交错计时，GEMM 预热 4 次后取 18 次 GPU 事件中位数，SwiGLU 预热 5 次后取 30 次。各项输出逐位一致，SwiGLU 后半行保持原值。
+
+| 算子 | 权重 N × K | 输入行跨度 | 原实现 ms | 特化 ms |
+| --- | ---: | ---: | ---: | ---: |
+| FC1 | 28672 × 5376 | 5376 | 35.303 | 34.042 |
+| QKV | 21504 × 5376 | 5376 | 26.374 | 25.550 |
+| FC2 | 5376 × 14336 | 28672 | 21.392 | 20.602 |
+| OutProj | 5376 × 7168 | 7168 | 8.831 | 8.428 |
+| SwiGLU | 无 | 28672 | 4.021 | 2.605 |
+
+使用 DTK 26.10 构建 `h3_bf16_ops.so`，SHA-256 为 `10d9e34e1095a6c3ced2c864e505aa6d73cfe61581f710d6c4d7c9895610fe75`。GEMM 首次派发时编译的 HSACO 为 `7deb8f5c1e397ed9ef56ccba26e5d12e1be3e78ff8216121ba324525108f0677`。运行 BF16 算子、Q/K、GEMM、OutProj 和插件注册测试，共 32 项通过。额外验证 1040 行及非默认流的单卡投影路径。未验证其他型号、15 秒输入及并发。
+
+单卡服务使用上述组合，另加载单卡 VAE 残差实现。5 秒橘猫请求采用 1344×768、124 帧、50 步、seed 42、DiT 常驻 16 层、预取 4 层和锁页内存。四个投影、SwiGLU 和 Q/K 各命中 2500 次。服务端 659.988 秒，去噪 634.328 秒，服务端报告峰值 46090 MB。与相同请求的首轮单次结果相比，服务端耗时下降 3.78%，去噪下降 3.06%。组合版与仅启用单卡 Q/K 新路径的采样轮输出 MP4 逐字节相同，SHA-256 为 `6274ceb1041e287e9b47f685bb981ae21e92ef1489e23ee652e12687c1051f85`。相较首轮缓存 JIT 版本，解码后的音频逐样本相同，视频 PSNR 为 45.87 dB。未确认画面差异的来源。
+
+### 发布分支集成验证
+
+在 `release/sglang_v1.0.0` 的 `3164771` 上保留 #442 的编译缓存与 #445 的目标缓冲区接口。单卡 OutProj 将可选输出缓冲区传给 GEMM。执行 `bash packaging/build_h3_bf16_ops.sh`，库 SHA-256 为 `10c7aad034e0bf2f95405e8e76517173c34963167cc127063a7dcc44da496118`。在同一设备用上述原 JIT 动态库复核 1、17、257、37824 行，Q、K、V 的位差异均为零。单卡环境运行插件注册、BF16、GEMM、OutProj、Q/K、视频 VAE 和 IPC 专项测试，共 49 项。上述 50 步计时来自合并发布分支改动前的实验版，未在集成版本重跑 50 步和多卡推理。
 ## 2026-12-28 GLM-5.3-Flash 整数量化的 DeepGEMM 默认路径
 
 仅修改 `hcu_sglang/serve_defaults.py`、`tests/test_glm53_serve_defaults.py` 和本记录。Flash INT8 与 W4A8 启动时不再注入 `SGLANG_INT8_DEEPGEMM_ASM=1`，保留用户显式值。权重打包和 DeepEP 分发沿用同一默认关闭的开关。
