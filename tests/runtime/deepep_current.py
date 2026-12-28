@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import unittest
 import torch
 from hcu_sglang.compat.aiter import bootstrap_aiter_compat
@@ -27,8 +27,8 @@ class DeepEPCurrentTests(unittest.TestCase):
             runner_backend=object(),
             quant_config={"hcu_w8a8_int8_dispatch": True}, use_fp8=True,
             use_nvfp4=False, return_recv_hook=False,
-            num_max_dispatch_tokens_per_rank=128, num_experts=192,
-            _get_buffer=lambda: buffer,
+            num_max_dispatch_tokens_per_rank=128, comm_experts=192,
+            _get_buffer=lambda topk, quant_group_size: buffer,
             _get_npu_mxfp_quantization_kwargs=lambda _: {},
         )
         x, ids, weights = torch.ones(1, 4096), torch.zeros(1, 8), torch.ones(1, 8)
@@ -63,8 +63,8 @@ class DeepEPCurrentTests(unittest.TestCase):
             runner_backend=object(),
             quant_config={"hcu_legacy_groupgemm": True}, use_fp8=True,
             use_nvfp4=False, return_recv_hook=False,
-            num_max_dispatch_tokens_per_rank=128, num_experts=192,
-            _get_buffer=lambda: buffer,
+            num_max_dispatch_tokens_per_rank=128, comm_experts=192,
+            _get_buffer=lambda topk, quant_group_size: buffer,
             _get_npu_mxfp_quantization_kwargs=lambda _: {},
         )
         with patch.object(D, "_DEEPEP_LL_DISPATCH_USES_QUANT_TYPE", False), patch.object(
@@ -93,10 +93,68 @@ class DeepEPCurrentTests(unittest.TestCase):
 
     def test_target_and_draft_reserve_one_buffer_for_max_layout(self):
         resources=SimpleNamespace(buffers={});group=SimpleNamespace(size=lambda:4)
-        def hint(tokens,hidden,ranks,experts,num_topk=8):return tokens*hidden*experts*num_topk
+        def hint(tokens,hidden,ranks,experts,num_topk=8,quant_group_size=0):return tokens*hidden*experts*num_topk
         with patch.object(D,'get_resources',return_value=resources),patch.object(D.Buffer,'get_low_latency_rdma_size_hint',side_effect=hint):
             D.DeepEPBuffer.register_low_latency_layout(group,128,64,256,8);state=D.DeepEPBuffer._state();size=state.low_latency_rdma_bytes
             D.DeepEPBuffer.register_low_latency_layout(group,128,64,64,4)
             self.assertIs(D.DeepEPBuffer._state(),state);self.assertEqual(state.low_latency_rdma_bytes,size);self.assertEqual(state.low_latency_num_qps,64)
 
-if __name__=='__main__':unittest.main()
+
+    def test_shared_buffer_transitions_are_atomic(self):
+        resources = SimpleNamespace(buffers={})
+        group = SimpleNamespace(size=lambda: 2)
+        buffer = SimpleNamespace(low_latency_mode=True, num_rdma_bytes=4096, clean_low_latency_buffer=Mock())
+        mode = D.DeepEPMode
+        B = D.DeepEPBuffer
+        with (
+            patch.object(D, "get_resources", return_value=resources),
+            patch.object(D, "_is_hcu", True),
+            patch.object(D, "_DEEPEP_LL_CLEAN_ACCEPTS_NUM_TOPK", True),
+            patch.object(D.Buffer, "get_low_latency_rdma_size_hint", return_value=2048) as hint,
+        ):
+            state = B._state()
+            state.__dict__.update(
+                buffer=buffer, group=group, group_size=2, hidden_size=64, num_experts=16,
+                num_topk=2, num_max_dispatch_tokens_per_rank=32,
+                num_qps_per_rank=8, deepep_mode=mode.AUTO, normal_hidden_bytes=128,
+            )
+            a = B.get_low_latency_layout()
+            b = a._replace(topk=3, quant_group_size=128)
+            B.transition_dispatch_state(mode.LOW_LATENCY, a)
+            buffer.clean_low_latency_buffer.assert_not_called()
+            B.transition_dispatch_state(mode.NORMAL)
+            B.transition_dispatch_state(mode.NORMAL)
+            B.get_deepep_buffer(group, 64, 2, mode.AUTO, 32, 8, 1, dispatch_mode=mode.NORMAL)
+            self.assertEqual(B.get_low_latency_layout(), a)
+            buffer.clean_low_latency_buffer.assert_not_called()
+            B.transition_dispatch_state(mode.LOW_LATENCY, b)
+            B.transition_dispatch_state(mode.LOW_LATENCY, b)
+            hint.assert_called_once_with(32, 64, 2, 16, num_topk=3, quant_group_size=128)
+            buffer.clean_low_latency_buffer.assert_called_once_with(32, 64, 16, num_topk=3, quant_group_size=128)
+            self.assertEqual(B.get_low_latency_layout(), b)
+            for next_layout in (b._replace(topk=5), a):
+                buffer.clean_low_latency_buffer.reset_mock()
+                B.transition_dispatch_state(mode.LOW_LATENCY, next_layout)
+                buffer.clean_low_latency_buffer.assert_called_once()
+            B.transition_dispatch_state(mode.NORMAL)
+            buffer.clean_low_latency_buffer.reset_mock()
+            B.transition_dispatch_state(mode.LOW_LATENCY, a)
+            buffer.clean_low_latency_buffer.assert_called_once_with(32, 64, 16, num_topk=2)
+            hint.return_value = 8192
+            with self.assertRaises(RuntimeError):
+                B.transition_dispatch_state(mode.LOW_LATENCY, b)
+            self.assertEqual(B.get_low_latency_layout(), a)
+            hint.return_value = 2048
+            buffer.clean_low_latency_buffer.side_effect = RuntimeError("native clean failed")
+            B.transition_dispatch_state(mode.NORMAL)
+            with self.assertRaisesRegex(RuntimeError, "native clean failed"):
+                B.transition_dispatch_state(mode.LOW_LATENCY, b)
+            self.assertEqual(B.get_low_latency_layout(), a)
+            self.assertEqual(state.dispatch_mode, D.DeepEPDispatchMode.NORMAL)
+            state.rail_only = True
+            with self.assertRaisesRegex(RuntimeError, "normal"):
+                B.transition_dispatch_state(mode.NORMAL)
+
+
+if __name__ == "__main__":
+    unittest.main()

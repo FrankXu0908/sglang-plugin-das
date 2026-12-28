@@ -467,9 +467,27 @@ class DeepEPDispatchMode(IntEnum):
     LOW_LATENCY = auto()
 
 
+class LowLatencyLayout(NamedTuple):
+    tokens: int
+    hidden: int
+    experts: int
+    topk: int
+    quant_group_size: int
+
+    def required_bytes(self, ranks):
+        kwargs = {"num_topk": self.topk}
+        if self.quant_group_size:
+            kwargs["quant_group_size"] = self.quant_group_size
+        return Buffer.get_low_latency_rdma_size_hint(
+            self.tokens, self.hidden, ranks, self.experts, **kwargs
+        )
+
+
 class DeepEPBuffer:
     """Managing facade for the process-wide DeepEP comm buffer; the state
     itself lives on ``ctx.resources`` (one entry per process)."""
+
+    capture_events = ContextVar("deepep_capture_events", default=None)
 
     @classmethod
     def _state(cls):
@@ -486,8 +504,11 @@ class DeepEPBuffer:
                 dispatch_mode=None,
                 rail_only=False,
                 deepep_mode=None,
+                group=None,
                 group_size=None,
+                quant_group_size=0,
                 hidden_size=None,
+                normal_hidden_bytes=0,
                 num_max_dispatch_tokens_per_rank=None,
                 num_experts=None,
                 num_topk=None,
@@ -503,13 +524,15 @@ class DeepEPBuffer:
         cls, group, num_tokens, hidden_size, num_experts, num_topk
     ):
         state = cls._state()
-        args = (num_tokens, hidden_size, group.size(), num_experts)
+        layout = LowLatencyLayout(num_tokens, hidden_size, num_experts, num_topk, 0)
         state.low_latency_rdma_bytes = max(
-            state.low_latency_rdma_bytes,
-            Buffer.get_low_latency_rdma_size_hint(*args, num_topk=num_topk),
-            # Layout cleaning uses the native API's default top-k requirement.
-            Buffer.get_low_latency_rdma_size_hint(*args),
+            state.low_latency_rdma_bytes, layout.required_bytes(group.size())
         )
+        if _DEEPEP_LL_DISPATCH_USES_QUANT_TYPE and deep_gemm_wrapper.DEEPGEMM_BLACKWELL:
+            state.low_latency_rdma_bytes = max(
+                state.low_latency_rdma_bytes,
+                layout._replace(quant_group_size=128).required_bytes(group.size()),
+            )
         state.low_latency_num_qps = max(
             state.low_latency_num_qps, num_experts // group.size()
         )
@@ -593,13 +616,24 @@ class DeepEPBuffer:
         num_max_dispatch_tokens_per_rank: int = -1,
         num_experts: int = -1,
         num_topk: int = -1,
+        *,
+        dispatch_mode=None,
+        quant_group_size=0,
     ):
         state = cls._state()
+        layout = LowLatencyLayout(
+            num_max_dispatch_tokens_per_rank, hidden_size, num_experts, num_topk, quant_group_size
+        )
         if state.buffer is not None:
-            if _is_hcu and deepep_mode.enable_low_latency():
-                cls.set_low_latency_layout(
-                    num_max_dispatch_tokens_per_rank, hidden_size, num_experts
-                )
+            if _is_hcu:
+                if state.group is not group and dist.get_process_group_ranks(
+                    group
+                ) != dist.get_process_group_ranks(state.group):
+                    raise RuntimeError("Shared DeepEP buffer requires the same ordered EP ranks")
+                if dispatch_mode == DeepEPMode.NORMAL and hidden_size * param_bytes > state.normal_hidden_bytes:
+                    raise RuntimeError("DeepEP normal dispatch exceeds the shared hidden capacity")
+                if dispatch_mode is not None:
+                    cls.transition_dispatch_state(dispatch_mode, layout)
             else:
                 incompatible = []
                 if state.group_size != group.size():
@@ -642,7 +676,9 @@ class DeepEPBuffer:
             return state.buffer
 
         state.deepep_mode = deepep_mode
+        state.group = group
         state.group_size = group.size()
+        state.quant_group_size = quant_group_size
         state.hidden_size = hidden_size
         state.num_max_dispatch_tokens_per_rank = num_max_dispatch_tokens_per_rank
         state.num_experts = num_experts
@@ -651,6 +687,7 @@ class DeepEPBuffer:
         num_nvl_bytes, num_rdma_bytes = 0, 0
         if deepep_mode.enable_normal():
             hidden_bytes = hidden_size * param_bytes
+            state.normal_hidden_bytes = hidden_bytes
             for config in (
                 DeepEPConfig.get_instance().normal_dispatch_config
                 or Buffer.get_dispatch_config(group.size()),
@@ -672,13 +709,7 @@ class DeepEPBuffer:
             if not _is_npu:
                 _set_nvshmem_qp_depth(num_max_dispatch_tokens_per_rank)
             num_rdma_bytes = max(
-                Buffer.get_low_latency_rdma_size_hint(
-                    num_max_dispatch_tokens_per_rank,
-                    hidden_size,
-                    group.size(),
-                    num_experts,
-                    num_topk=num_topk,
-                ),
+                layout.required_bytes(group.size()),
                 num_rdma_bytes,
             )
 
@@ -752,7 +783,7 @@ class DeepEPBuffer:
             if (
                 get_disagg().disaggregation_mode != "decode"
                 or not deepep_mode.enable_low_latency()
-                or state.dispatch_mode == DeepEPDispatchMode.NORMAL
+                or dispatch_mode == DeepEPMode.NORMAL
                 or group.size() != 16
                 or not Buffer.is_ll_layered_opt_enabled(group.size())
                 or Buffer.ll_layered_opt_token_nums_threshold() != 0
@@ -765,6 +796,8 @@ class DeepEPBuffer:
         if rails:
             logger.info("DeepEP decode rail-only transport initialized with %s", rails)
         state.num_qps_per_rank = num_qps_per_rank
+        if dispatch_mode is not None:
+            cls.transition_dispatch_state(dispatch_mode, layout)
         return state.buffer
 
     @classmethod
@@ -772,79 +805,79 @@ class DeepEPBuffer:
         state = cls._state()
         if not _is_hcu or state.buffer is None or not state.buffer.low_latency_mode:
             return None
-        return (
+        return LowLatencyLayout(
             state.num_max_dispatch_tokens_per_rank,
             state.hidden_size,
             state.num_experts,
+            state.num_topk,
+            state.quant_group_size,
         )
 
     @classmethod
-    def set_low_latency_layout(
-        cls, num_max_dispatch_tokens_per_rank, hidden_size, num_experts
-    ):
-        layout = (num_max_dispatch_tokens_per_rank, hidden_size, num_experts)
-        if cls.get_low_latency_layout() == layout:
-            return
-        state = cls._state()
-        required_bytes = Buffer.get_low_latency_rdma_size_hint(
-            num_max_dispatch_tokens_per_rank,
-            hidden_size,
-            state.buffer.group_size,
-            num_experts,
-        )
-        if required_bytes > state.buffer.num_rdma_bytes:
-            raise RuntimeError(
-                f"DeepEP low-latency layout {layout} needs {required_bytes} bytes, "
-                f"but the shared buffer has {state.buffer.num_rdma_bytes}. "
-                "Initialize the largest communication layout first."
-            )
-        # HCU LL metadata offsets depend on the expert count. In DSpark the
-        # target and draft share this allocation but use different layouts;
-        # old payload bytes must not become counters/pointers in the new one.
-        state.buffer.clean_low_latency_buffer(*layout)
-        (
-            state.num_max_dispatch_tokens_per_rank,
-            state.hidden_size,
-            state.num_experts,
-        ) = layout
-
-    @classmethod
-    def clean_buffer(cls):
+    def clean_buffer(cls, layout=None):
         state = cls._state()
         if not state.buffer.low_latency_mode:
             return
+        layout = layout or cls.get_low_latency_layout()
         kwargs = {}
         if _DEEPEP_LL_CLEAN_ACCEPTS_NUM_TOPK:
-            kwargs["num_topk"] = state.num_topk
+            kwargs["num_topk"] = layout.topk
+        if layout.quant_group_size:
+            kwargs["quant_group_size"] = layout.quant_group_size
         state.buffer.clean_low_latency_buffer(
-            state.num_max_dispatch_tokens_per_rank,
-            state.hidden_size,
-            state.num_experts,
-            **kwargs,
+            layout.tokens, layout.hidden, layout.experts, **kwargs
         )
+        events = cls.capture_events.get()
+        if events is not None:
+            events.append(("clean", DeepEPMode.LOW_LATENCY, layout, ()))
 
     @classmethod
-    def set_dispatch_mode_as_normal(cls):
+    def transition_dispatch_state(cls, mode, layout=None, *, captured_clean=False):
         state = cls._state()
-        if state.rail_only:
-            raise RuntimeError("DeepEP normal dispatch is incompatible with decode-only rails")
-        state.dispatch_mode = DeepEPDispatchMode.NORMAL
-
-    @classmethod
-    def set_dispatch_mode_as_low_latency(cls):
-        state = cls._state()
-        if state.dispatch_mode == DeepEPDispatchMode.NORMAL:
-            cls.clean_buffer()
+        if mode.is_normal():
+            if state.rail_only or not state.deepep_mode.enable_normal():
+                raise RuntimeError("DeepEP normal dispatch requires a normal-mode allocation")
+            state.dispatch_mode = DeepEPDispatchMode.NORMAL
+            return
+        if not mode.is_low_latency() or not state.buffer.low_latency_mode:
+            raise RuntimeError("DeepEP low-latency dispatch requires a low-latency allocation")
+        current = cls.get_low_latency_layout()
+        layout = layout or current
+        if layout != current and (
+            layout.experts % state.group_size
+            or layout.experts // state.group_size > state.num_qps_per_rank
+            or layout.required_bytes(state.group_size) > state.buffer.num_rdma_bytes
+        ):
+            raise RuntimeError(f"DeepEP shared buffer cannot accommodate layout {layout}")
+        if layout != current or state.dispatch_mode == DeepEPDispatchMode.NORMAL:
+            if not captured_clean:
+                cls.clean_buffer(layout)
+            state.num_max_dispatch_tokens_per_rank = layout.tokens
+            state.hidden_size = layout.hidden
+            state.num_experts = layout.experts
+            state.num_topk = layout.topk
+            state.quant_group_size = layout.quant_group_size
         state.dispatch_mode = DeepEPDispatchMode.LOW_LATENCY
 
     @classmethod
     def set_dispatch_mode(cls, mode: DeepEPMode):
-        if mode.is_low_latency():
-            cls.set_dispatch_mode_as_low_latency()
-        elif mode.is_normal():
-            cls.set_dispatch_mode_as_normal()
-        else:
-            raise Exception("unsupported mode")
+        if cls._state().buffer is not None:
+            cls.transition_dispatch_state(mode)
+
+    @classmethod
+    def set_dispatch_mode_as_low_latency(cls):
+        cls.transition_dispatch_state(DeepEPMode.LOW_LATENCY)
+
+    @classmethod
+    def set_dispatch_mode_as_normal(cls):
+        cls.transition_dispatch_state(DeepEPMode.NORMAL)
+
+    @classmethod
+    def record_communication(cls, op, mode, route=()):
+        events = cls.capture_events.get()
+        if events is not None:
+            layout = cls.get_low_latency_layout() if mode.is_low_latency() else None
+            events.append((op, mode, layout, route))
 
 
 class DeepEPConfig(BaseDispatcherConfig):
@@ -1214,7 +1247,10 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         context = getattr(self, "_dsv41_fixed_graph", None)
         if context is not None:
             return context.dispatch(self, x, topk_ids, topk_weights, previous_event)
-        buffer = self._get_buffer()
+        buffer = self._dispatch_buffer = self._get_buffer()
+        DeepEPBuffer.record_communication(
+            "dispatch", self.dispatch_mode, (self.num_experts, topk_ids.shape[1], self.hidden_size)
+        )
         if getattr(buffer, "_hcu_fixed_dispatch_pending", False):
             buffer._hcu_fixed_dispatch_event.synchronize()
             buffer._hcu_fixed_dispatch_pending = False
@@ -1314,7 +1350,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
     def combine_b(self, output, previous_event):
         hidden_states, event = self._combine_core(output, previous_event)
         event.current_stream_wait() if self.async_finish else ()
-        self.handle = None
+        self.handle = self._dispatch_buffer = None
         self.src2dst = None
         return hidden_states
 
@@ -1322,7 +1358,8 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         context = getattr(self, "_dsv41_fixed_graph", None)
         if context is not None:
             return context.combine(self, x, previous_event)
-        buffer = self._get_buffer()
+        buffer = self._dispatch_buffer
+        DeepEPBuffer.record_communication("combine", self.dispatch_mode)
         _deepep_precompile_tp_barrier()
         combined_x, _, event = buffer.combine(
             x,
@@ -1335,8 +1372,6 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         return combined_x, event
 
     def _get_buffer(self):
-        DeepEPBuffer.set_dispatch_mode_as_normal()
-
         return DeepEPBuffer.get_deepep_buffer(
             self.group,
             self.hidden_size,
@@ -1345,6 +1380,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             self.num_max_dispatch_tokens_per_rank,
             self.num_experts,
             self.router_topk,
+            dispatch_mode=self.dispatch_mode,
         )
 
 
@@ -1410,19 +1446,19 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
     ):
-        buffer = self._get_buffer()
+        group_size = self.group.size()
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
         topk_ids = topk_ids.to(torch.int64)
         expected_m = (
-            hidden_states.shape[0] * buffer.group_size * topk_ids.shape[1]
+            hidden_states.shape[0] * group_size * topk_ids.shape[1]
             + self.num_experts
         ) // self.num_experts
         if self.comm_experts != self.num_experts:
             from hcu_sglang.layers.moe.dspark_layout import remap_draft_routes
 
             topk_ids, topk_weights = remap_draft_routes(
-                topk_ids, topk_weights, self.num_experts // buffer.group_size,
-                self.comm_experts // buffer.group_size, self.comm_topk,
+                topk_ids, topk_weights, self.num_experts // group_size,
+                self.comm_experts // group_size, self.comm_topk,
             )
         hidden_states, masked_m, event, hook = self._dispatch_core(
             hidden_states,
@@ -1493,10 +1529,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             else dict()
         )
 
-        buffer = self._get_buffer()
-        _deepep_precompile_tp_barrier()
-        npu_mxfp_quantization_opts = self._get_npu_mxfp_quantization_kwargs(buffer)
-        if (
+        use_vendor_groupgemm = (
             use_groupgemm
             and _DEEPEP_LL_DISPATCH_USES_QUANT_TYPE
             and (
@@ -1506,78 +1539,52 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                 or self.quant_config.get("hcu_w4a8_int8_dispatch", False)
                 or self.quant_config.get("hcu_w8a8_int8_dispatch", False)
             )
-        ):
+        )
+        quant_group_size = (
+            128
+            if _DEEPEP_LL_DISPATCH_USES_QUANT_TYPE
+            and not use_vendor_groupgemm
+            and fp8_deepgemm_scale_opts.get("use_ue8m0", False)
+            else 0
+        )
+        buffer = self._get_buffer(topk_ids.shape[1], quant_group_size)
+        self._dispatch_buffer = buffer
+        _deepep_precompile_tp_barrier()
+        npu_mxfp_quantization_opts = self._get_npu_mxfp_quantization_kwargs(buffer)
+        if use_vendor_groupgemm:
             if _is_hcu and (
                 self.quant_config.get("hcu_w4a8_int8_dispatch", False)
                 or self.quant_config.get("hcu_w8a8_int8_dispatch", False)
             ):
-                packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
-                    _quant_type_dispatch(
-                        buffer,
-                        hidden_states,
-                        topk_ids,
-                        topk_weights,
-                        self.num_max_dispatch_tokens_per_rank,
-                        self.comm_experts,
-                        quant_type=1,
-                        fp8_round_scale=False,
-                        async_finish=not self.return_recv_hook,
-                        return_recv_hook=self.return_recv_hook,
-                    )
-                )
+                quant_type = 1
             elif (
                 _use_fp8_w8a8_moe
                 or self.quant_config.get("hcu_w8a8_fp8_dispatch", False)
             ) and not preserve_input_dtype:
-                packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
-                    _quant_type_dispatch(
-                        buffer,
-                        hidden_states,
-                        topk_ids,
-                        topk_weights,
-                        self.num_max_dispatch_tokens_per_rank,
-                        self.comm_experts,
-                        quant_type=2,
-                        fp8_round_scale=False,
-                        async_finish=not self.return_recv_hook,
-                        return_recv_hook=self.return_recv_hook,
-                    )
-                )
+                quant_type = 2
             elif (
                 preserve_input_dtype
                 or self.deepep_output_dtype == DispatcherOutputDtype.BF16
                 or _use_marlin_w16a16_moe
                 or _use_marlin_w4a16_moe
             ):
-                packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
-                    _quant_type_dispatch(
-                        buffer,
-                        hidden_states,
-                        topk_ids,
-                        topk_weights,
-                        self.num_max_dispatch_tokens_per_rank,
-                        self.comm_experts,
-                        quant_type=0,
-                        fp8_round_scale=False,
-                        async_finish=not self.return_recv_hook,
-                        return_recv_hook=self.return_recv_hook,
-                    )
-                )
+                quant_type = 0
             else:
-                packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
-                    _quant_type_dispatch(
-                        buffer,
-                        hidden_states,
-                        topk_ids,
-                        topk_weights,
-                        self.num_max_dispatch_tokens_per_rank,
-                        self.comm_experts,
-                        quant_type=1,
-                        fp8_round_scale=False,
-                        async_finish=not self.return_recv_hook,
-                        return_recv_hook=self.return_recv_hook,
-                    )
+                quant_type = 1
+            packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
+                _quant_type_dispatch(
+                    buffer,
+                    hidden_states,
+                    topk_ids,
+                    topk_weights,
+                    self.num_max_dispatch_tokens_per_rank,
+                    self.comm_experts,
+                    quant_type=quant_type,
+                    fp8_round_scale=False,
+                    async_finish=not self.return_recv_hook,
+                    return_recv_hook=self.return_recv_hook,
                 )
+            )
         else:
             packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
                 _low_latency_dispatch_compat(
@@ -1601,6 +1608,13 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                     async_finish=not self.return_recv_hook,
                     return_recv_hook=self.return_recv_hook,
                 )
+            )
+        if DeepEPBuffer.capture_events.get() is not None:
+            if not use_vendor_groupgemm:
+                quant_type = 3 if quant_group_size else (2 if self.use_fp8 and not preserve_input_dtype else 0)
+            route = self.handle[-2:] if _DEEPEP_LL_DISPATCH_USES_QUANT_TYPE else ()
+            DeepEPBuffer.record_communication(
+                "dispatch", self.dispatch_mode, (quant_type, self.return_recv_hook, *route)
             )
         return packed_recv_hidden, self.packed_recv_count, event, hook
 
@@ -1637,6 +1651,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             topk_ids,
             topk_weights,
         )
+        DeepEPBuffer.record_communication("combine", self.dispatch_mode)
         return hidden_states, event, hook
 
     def combine_b(self, hidden_states, event, hook):
@@ -1716,12 +1731,13 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                     return_recv_hook=self.return_recv_hook,
                     **overlap_args_dict,
                 )
-        self.packed_recv_count = self.handle = None
+        self.packed_recv_count = self.handle = self._dispatch_buffer = None
         return combined_hidden_states, event, hook
 
     @torch._dynamo.disable()
-    def _get_buffer(self):
-        DeepEPBuffer.set_dispatch_mode_as_low_latency()
+    def _get_buffer(self, topk=None, quant_group_size=0):
+        if self.handle is not None:
+            return self._dispatch_buffer
         return DeepEPBuffer.get_deepep_buffer(
             self.group,
             self.hidden_size,
@@ -1729,7 +1745,9 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             self.deepep_mode,
             self.num_max_dispatch_tokens_per_rank,
             self.comm_experts,
-            self.comm_topk,
+            self.comm_topk if topk is None else topk,
+            dispatch_mode=self.dispatch_mode,
+            quant_group_size=quant_group_size,
         )
 
 

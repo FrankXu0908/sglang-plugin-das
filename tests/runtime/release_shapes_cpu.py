@@ -552,24 +552,23 @@ class TestKeywordPassthrough(unittest.TestCase):
             )
             self.assertEqual(seen[-1], ("v0523", buf))
 
-    def test_deepep_capture_delegates_to_release_original_and_ends_capture(self):
+    def test_deepep_capture_keeps_backend_arguments(self):
         from hcu_sglang import deepep_graph
 
+        backend = types.SimpleNamespace()
         events = []
-        runner = types.SimpleNamespace(
-            deepep_adapter=types.SimpleNamespace(capture_end=lambda: events.append("capture_end"))
-        )
 
-        def orig_v100(self, size, forward, variant_label=None, attention_variant=None):
-            events.append(("orig_v100", size, variant_label))
+        def capture(self, shape_key, forward_fn, capture_inputs=None, post_warmup_hook=None):
+            events.append((shape_key, forward_fn(), capture_inputs, post_warmup_hook))
             return "done"
 
         with device(deepep_graph, True):
-            self.assertEqual(
-                deepep_graph.around_capture(orig_v100, runner, 4, lambda: None, variant_label="v"),
-                "done",
+            result = deepep_graph.around_capture(
+                capture, backend, "key", lambda: "out", "inputs", post_warmup_hook="hook"
             )
-        self.assertEqual(events, [("orig_v100", 4, "v"), "capture_end"])
+        self.assertEqual(result, "done")
+        self.assertEqual(events, [("key", "out", "inputs", "hook")])
+        self.assertEqual(backend._hcu_deepep_graphs, {"key": None})
 
 
 if __name__ == "__main__":
