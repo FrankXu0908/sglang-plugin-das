@@ -88,6 +88,38 @@ class TestMiniMaxH3Gemm(unittest.TestCase):
                     binary = rebuilt
                 probe.assert_not_called()
 
+    @unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), "requires HIP")
+    @torch.no_grad()
+    def test_single_gpu_projection_shapes(self):
+        if not gemm._supported_device(0) or shutil.which("aicc") is None:
+            self.skipTest("requires gfx936 and aicc")
+        if importlib.util.find_spec("tilelang") is None:
+            self.skipTest("requires TileLang HCU")
+        from hcu_sglang.multimodal_gen import minimax_h3_outproj
+
+        opts = {"device": "cuda", "dtype": torch.bfloat16}
+        with torch.cuda.stream(torch.cuda.Stream()):
+            for name, (n, k) in gemm._SINGLE_SHAPES.items():
+                w = torch.randn(n, k, **opts)
+                x = torch.randn(1040, k * 2 if name == "fc2" else k, **opts)[:, :k]
+                if name == "outproj":
+                    out = minimax_h3_outproj.try_outproj(x, w, None)
+                else:
+                    out = gemm.try_gemm(name, x, w, None)
+                self.assertIsNotNone(out)
+                ref = torch.nn.functional.linear(x, w)
+                self.assertTrue(torch.equal(out.view(torch.int16), ref.view(torch.int16)), name)
+                if name == "outproj":
+                    dest = torch.empty_like(out)
+                    self.assertIs(minimax_h3_outproj.try_outproj(x, w, None, out=dest), dest)
+                    self.assertTrue(torch.equal(dest.view(torch.int16), ref.view(torch.int16)))
+                if name == "fc2":
+                    dense = gemm.try_gemm(name, x.contiguous(), w, None)
+                    self.assertTrue(torch.equal(dense.view(torch.int16), ref.view(torch.int16)))
+                self.assertIsNone(gemm.try_gemm(name, x[:-1], w, None))
+                self.assertIsNone(gemm.try_gemm(name, x, w, w[:, 0]))
+                del out, ref, w, x
+
     def test_missing_toolchain_is_cached(self):
         gemm._load_kernels.cache_clear()
         self.addCleanup(gemm._load_kernels.cache_clear)

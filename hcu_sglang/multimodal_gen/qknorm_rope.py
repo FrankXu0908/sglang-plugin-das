@@ -42,11 +42,7 @@ def around_minimax_h3_attention_init(original, attention, *args, **kwargs):
 def around_minimax_h3_attend(original, attention, *args, **kwargs):
     from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 
-    if (
-        not attention._use_fused_qknorm_rope
-        or torch.is_grad_enabled()
-        or torch.compiler.is_compiling()
-    ):
+    if torch.is_grad_enabled() or torch.compiler.is_compiling():
         return original(attention, *args, **kwargs)
 
     if not get_bool_env_var(_H3_4HEADS_ENV, "false"):
@@ -58,6 +54,8 @@ def around_minimax_h3_attend(original, attention, *args, **kwargs):
                 return out
         return original(attention, *args, **kwargs)
 
+    if not attention._use_fused_qknorm_rope:
+        return original(attention, *args, **kwargs)
     token = _H3_4HEADS_ACTIVE.set(True)
     try:
         return original(attention, *args, **kwargs)

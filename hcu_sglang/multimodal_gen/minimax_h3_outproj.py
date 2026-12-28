@@ -55,6 +55,10 @@ def _supported_device(index):
 
 
 def try_outproj(x, weight, bias, *, out=None):
+    if weight.shape == (5376, 7168):
+        from hcu_sglang.multimodal_gen.minimax_h3_gemm import try_gemm
+
+        return try_gemm("outproj", x, weight, bias, out=out)
     if (
         bias is not None
         or x.ndim != 2

@@ -130,12 +130,12 @@ __global__ void gate_only(U4 *x, const U4 *other, const U4 *gate,
   x[i] = a;
 }
 
-template <int Threads> __global__ void swiglu(U4 *x, int n) {
+template <int Threads, int Width> __global__ void swiglu(U4 *x, int n) {
   unsigned i = blockIdx.x * Threads + threadIdx.x;
-  if (i >= n * 896)
+  if (i >= n * Width)
     return;
-  unsigned offset = i + i / 896 * 896;
-  U4 g = x[offset], u = x[offset + 896];
+  unsigned offset = i + i / Width * Width;
+  U4 g = x[offset], u = x[offset + Width];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     F2 a = widen(g[j]);
@@ -176,6 +176,35 @@ __device__ __forceinline__ U4 norm_rope(U4 val, U4 weight, U4 cos, U4 sin,
   }
   return result;
 }
+namespace {
+constexpr int kNumHeads = 56;
+constexpr int kHeadDim = 128;
+constexpr int kRopeDim = 96;
+constexpr int kVectorWidth = sizeof(U4) / sizeof(uint16_t);
+constexpr int kLanesPerHead = kHeadDim / kVectorWidth;
+constexpr int kHeadsPerBlock = 8;
+constexpr int kThreads = kHeadsPerBlock * kLanesPerHead;
+constexpr int kBlocksPerToken = kNumHeads / kHeadsPerBlock;
+static_assert(kNumHeads % kHeadsPerBlock == 0);
+
+__global__ void fused_qknorm_rope_single(
+    U4 *q, U4 *k, const U4 *q_weight, const U4 *k_weight,
+    const U4 *cos_sin_cache, const int64_t *positions, float eps) {
+  const unsigned token = blockIdx.x / kBlocksPerToken;
+  const unsigned head = blockIdx.x % kBlocksPerToken * kHeadsPerBlock +
+                        threadIdx.x / kLanesPerHead;
+  const unsigned lane = threadIdx.x % kLanesPerHead;
+  const unsigned offset = (token * 3 * kNumHeads + head) * kLanesPerHead + lane;
+  constexpr int kCacheWidth = kRopeDim / kVectorWidth;
+  const unsigned cache_offset = positions[token] * kCacheWidth + lane % (kCacheWidth / 2);
+  const U4 cos = cos_sin_cache[cache_offset];
+  const U4 sin = cos_sin_cache[cache_offset + kCacheWidth / 2];
+  const U4 query = q[offset], key = k[offset];
+  q[offset] = norm_rope(query, q_weight[lane], cos, sin, lane, eps);
+  k[offset] = norm_rope(key, k_weight[lane], cos, sin, lane, eps);
+}
+}
+
 template <int Threads, bool Exchange = false>
 __global__ void qkv_pack(const U4 *q, const U4 *k, const U4 *v, const U4 *wq,
                          const U4 *wk, const U4 *cache, const int64_t *pos,
@@ -218,11 +247,22 @@ extern "C" int h3_gate(U4 *x, U4 *y, U4 *g, int64_t *idx, int stride, int n,
   return hipGetLastError();
 }
 extern "C" int h3_swiglu(U4 *x, int n, hipStream_t s) {
-  swiglu<128><<<n * 7, 128, 0, s>>>(x, n);
+  swiglu<128, 896><<<n * 7, 128, 0, s>>>(x, n);
+  return hipGetLastError();
+}
+extern "C" int h3_swiglu_single(U4 *x, int n, hipStream_t s) {
+  swiglu<128, 1792><<<n * 14, 128, 0, s>>>(x, n);
   return hipGetLastError();
 }
 extern "C" int h3_merge(U4 *x, U4 *y, int n, hipStream_t s) {
   merge_heads<256><<<(n * 448 + 255) / 256, 256, 0, s>>>(x, y, n);
+  return hipGetLastError();
+}
+extern "C" int h3_qk_single(U4 *q, U4 *k, const U4 *q_weight, const U4 *k_weight,
+                            const U4 *cos_sin_cache, const int64_t *positions,
+                            int num_tokens, float eps, hipStream_t stream) {
+  fused_qknorm_rope_single<<<num_tokens * kBlocksPerToken, kThreads, 0, stream>>>(
+      q, k, q_weight, k_weight, cos_sin_cache, positions, eps);
   return hipGetLastError();
 }
 extern "C" int h3_qpack(U4 *q, U4 *k, U4 *v, U4 *wq, U4 *wk, U4 *cache,

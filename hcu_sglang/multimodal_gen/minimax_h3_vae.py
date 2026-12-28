@@ -1,6 +1,41 @@
 from copy import copy
 
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import get_gcn_arch, is_hcu
+
+
+def around_scaled_residual_add(original, residual, x, scale):
+    import torch
+
+    if not torch.version.hip or not residual.is_cuda:
+        return original(residual, x, scale)
+    if (
+        torch.is_grad_enabled()
+        or torch.compiler.is_compiling()
+        or residual.dtype != torch.float32
+        or x.dtype not in (torch.float16, torch.bfloat16)
+        or scale.dtype != torch.float32
+        or residual.device != x.device
+        or residual.device != scale.device
+        or residual.shape != x.shape
+        or not x.numel()
+        or scale.shape != (x.shape[-1],)
+        or not all(t.is_contiguous() for t in (residual, x, scale))
+        or get_gcn_arch(x.device.index).partition(":")[0] != "gfx936"
+    ):
+        return None
+
+    import triton
+
+    from hcu_sglang.multimodal_gen.minimax_h3_vae_residual import _scaled_residual_add
+
+    with torch.cuda.device(x.device):
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        out = torch.empty_like(residual)
+        _scaled_residual_add[(triton.cdiv(x.numel(), 1024),)](
+            out, residual, x, scale, x.numel(), x.shape[-1], 1024
+        )
+        return out
 
 
 def around_convert_numpy_to_tensor(original, numpy_array, device=None):

@@ -173,6 +173,12 @@ def register_hooks(registry=None) -> None:
         HookType.AROUND,
     )
     HookRegistry.register(
+        "sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.base_module."
+        "try_fused_scaled_residual_add_exact",
+        minimax_h3_vae.around_scaled_residual_add,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
         "sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae."
         "AutoencoderKL.setup_forward",
         minimax_h3_vae.around_setup_forward,
