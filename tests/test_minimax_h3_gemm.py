@@ -1,5 +1,8 @@
 import importlib.util
+import os
+from pathlib import Path
 import shutil
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -48,6 +51,42 @@ class TestMiniMaxH3Gemm(unittest.TestCase):
             self.assertEqual(apply(original, method, layer, x, bias), "original")
             original.assert_called_with(method, layer, x, bias)
             provider.assert_called_with("fc2", x, layer.weight, bias)
+
+    def test_cached_build_does_not_spawn_compiler(self):
+        gemm._build.cache_clear()
+        self.addCleanup(gemm._build.cache_clear)
+
+        def compile_kernel(command, **kwargs):
+            self.assertIn("--genco", command)
+            Path(command[-1]).write_bytes(b"module")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            driver = root / "bin/aicc"
+            clang = root / "aillvm/bin/clang++"
+            for tool in (driver, clang):
+                tool.parent.mkdir(parents=True)
+                tool.write_bytes(b"v1")
+            spec = SimpleNamespace(origin=str(root / "tilelang/__init__.py"))
+            with (
+                patch.dict(os.environ, TORCH_EXTENSIONS_DIR=tmp),
+                patch.object(gemm.shutil, "which", return_value=str(driver)),
+                patch.object(gemm.importlib.util, "find_spec", return_value=spec),
+                patch.object(gemm.subprocess, "run", side_effect=compile_kernel) as run,
+                patch.object(gemm.subprocess, "check_output") as probe,
+            ):
+                binary = gemm._build()
+                gemm._build.cache_clear()
+                self.assertEqual(gemm._build(), binary)
+                run.assert_called_once()
+                for count, tool in enumerate((driver, clang), 2):
+                    gemm._build.cache_clear()
+                    tool.write_bytes(b"v2")
+                    rebuilt = gemm._build()
+                    self.assertNotEqual(rebuilt, binary)
+                    self.assertEqual(run.call_count, count)
+                    binary = rebuilt
+                probe.assert_not_called()
 
     def test_missing_toolchain_is_cached(self):
         gemm._load_kernels.cache_clear()
