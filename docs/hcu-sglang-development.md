@@ -8377,3 +8377,10 @@ DTK 26.10、PyTorch HIP 2.13、BW1000、adapter-das `7368595`，在原实验版�
 支持 pair32 的 HCU 上，INT8 DeepEP 的 normal 沿用 contiguous，low_latency 默认使用 masked pair32（MODE=1001）。auto 仅在 contiguous 也返回七维 pair32 时按 #409 共享权重，三维布局仍分开保存。显式启用 ASM 仍会选择原 masked ASM 路径。
 
 本地复现两种量化的旧默认值后，修复后的回归用例、12 项权重分发测试和 72 组启动参数检查通过。参数检查覆盖 IFB、预填充、解码和独立编码器，交叉三种 DeepEP 模式及未设置、显式关闭、显式开启。全量单测受依赖缺失、平台差异和基线哈希不一致影响，未通过。未实测 HCU 内核、dense MODE=1002 网格写入、实际显存、图重放、性能或端到端精度。
+
+## 2026-12-28 迁移 Qwen3-MoE compressed-tensors 路由 gate 量化修复
+
+将 0.5.18 的 [sglang-das #492](https://github.com/HYGON-AI/sglang-das/pull/492) 迁移至 SGLang 1.0.0 插件。上游 `Qwen3MoeSparseMoeBlock.__init__` 仅对 `modelslim` 传递 `quant_config` 给路由 `self.gate`，导致 `Qwen3-Coder-480B-A35B-Instruct` 等 `compressed-tensors` FP8 权重的 `gate` 层丢弃 `weight_scale` 直接硬转 BF16，引发路由错乱与输出乱码。
+
+- 修改 `hcu_sglang/models/qwen/qwen3_moe.py`：在 HCU 上为 `sglang.srt.models.qwen3_moe.Qwen3MoeSparseMoeBlock.__init__` 注册 `AROUND` Hook；当 `quant_config.get_name() == "compressed_tensors"` 时以该 `quant_config` 重建 `self.gate = ReplicatedLinear(..., quant_config=quant_config, prefix=add_prefix("gate", prefix))`（若检查点忽略 `gate` 层，由 `CompressedTensorsConfig` 自动回退非量化线性层）。不影响 `modelslim`、在线 `fp8`、`bf16` 及非 HCU 路径。
+- 新增 `tests/test_qwen3_moe_gate_quant.py`（3 项单测），通过本地 `python ci/l0_gate.py` 与 `python -m unittest tests/test_qwen3_moe_gate_quant.py -v`。当前无可用卡，未在 HCU 上进行 `Qwen3-Coder-480B-A35B-Instruct` 实卡整模推理验证。

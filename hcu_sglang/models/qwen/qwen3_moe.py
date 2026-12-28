@@ -14,12 +14,60 @@ from hcu_sglang.utils.module_patch import get_original_attr
 logger = logging.getLogger(__name__)
 
 _TARGET = "sglang.srt.models.qwen3_moe.Qwen3MoeAttention.apply_qk_norm_rope"
+_MOE_INIT_TARGET = "sglang.srt.models.qwen3_moe.Qwen3MoeSparseMoeBlock.__init__"
 _MODULE = "sglang.srt.models.qwen3_moe"
+
+
+def _is_hcu() -> bool:
+    from hcu_sglang.utils.detection import is_hcu
+
+    return is_hcu()
 
 
 def register() -> None:
     logger.info("[hcu_sglang] register REPLACE hook: %s", _TARGET)
     HookRegistry.register(_TARGET, replacement_apply_qk_norm_rope, HookType.REPLACE)
+    if _is_hcu():
+        logger.info("[hcu_sglang] register AROUND hook: %s", _MOE_INIT_TARGET)
+        HookRegistry.register(
+            _MOE_INIT_TARGET,
+            around_sparse_moe_block_init,
+            HookType.AROUND,
+        )
+
+
+def around_sparse_moe_block_init(
+    original,
+    self,
+    layer_id,
+    config,
+    quant_config=None,
+    prefix: str = "",
+):
+    result = original(
+        self,
+        layer_id,
+        config,
+        quant_config=quant_config,
+        prefix=prefix,
+    )
+    if not _is_hcu() or quant_config is None:
+        return result
+    get_name = getattr(quant_config, "get_name", None)
+    if not callable(get_name) or get_name() != "compressed_tensors":
+        return result
+
+    from sglang.srt.layers.linear import ReplicatedLinear
+    from sglang.srt.utils import add_prefix
+
+    self.gate = ReplicatedLinear(
+        config.hidden_size,
+        config.num_experts,
+        bias=False,
+        quant_config=quant_config,
+        prefix=add_prefix("gate", prefix),
+    )
+    return result
 
 
 def replacement_apply_qk_norm_rope(self, qkv, positions, forward_batch):
