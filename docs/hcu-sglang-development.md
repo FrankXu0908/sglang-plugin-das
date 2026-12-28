@@ -8199,3 +8199,76 @@ Draft 捕图。算术 9/9、并发数列 16/16。8 条长文检索在上限 1024
 - 新增缓存测试，覆盖首次编译、清除进程内缓存后复用磁盘产物，以及 aicc 或 clang++ 内容改变时重新构建。GEMM、OutProj 与 Diffusion 注册共 22 项测试通过。
 - 在 gfx936 八卡、TP2、SP4、Ulysses4 上，预先构建新缓存后重启服务。沿用六项 BF16 优化的 HIP 模块加载方式，未使用打包的共享库。每个长度先做 3 步预热，每卡抽查 QKV、FC1 和 FC2 的前两次输出，与 F.linear 逐位一致。正式请求各 50 步，三项 GEMM 每项每卡命中 2500 次，FC2 行步长为 14336。OutProj 保留原有门槛。
 - 1344×768、固定种子的 5、10、15 秒请求客户端分别耗时 94.53、270.19、537.54 秒，原始 MP4 分别与实验版 QKV 和六项优化的对应输出逐字节一致。此轮服务使用 #440 的 233fb0e 加缓存修复与六项优化，非当前发布分支的整包部署。每种时长各测一次，未验证八卡同时冷编译及并发请求。
+
+## 2026-12-25 MiniMax M3.1 Flash 迁移到 SGLang 1.0.0
+
+从发布分支 `753757f` 对照项目分支 `6a8106e`，保留已有的 1.0.0 HIP Verify、
+CP 和 HTTP Worker 实现。新增功能和回退条件见[配置说明](configuration.md#minimax-m31-flash-请求策略与校验错误)。
+
+- 服务入口沿用一次性注册和 `hcu_sglang.http_worker:app`，显式指定的 ASGI 应用优先。
+  恢复 DeepEP 专用注册及图捕获，按 SGLang 的架构查询接口只在目标 HIP W4A8
+  模型的 DSpark DP 解析期间允许 DeepEP。保留原有后端和其他模型校验。
+- 目标分发器接收 INT8，每个专家按 256 行对齐。专用 HIPC 权重保持原始宽度和
+  检查点缩放，分别进入 normal 和 low-latency 核心。通用 W4A8 配置不会覆盖它。
+- 静态 DSpark 保留 7 个草稿、8 个验证位置。无捕图批次时跳过专用预热。
+  HiSparse 的 FP8 索引按 32 个位置分组，未对齐尾部按有效目标页回写，填充行不参与。
+  移入 Mooncake 按头换页和可选验证宽度。E54 保持 HiSparse 关闭。
+- 组合验证使用 adapter `b8c6e680`、SGLang 1.0.0、Torch 2.13.0 和 DTK 26.10。
+  在无设备容器中模拟 gfx938 设备信息，使用 E54 启动参数解析 Prefill 和 Decode，
+  分别应用 58 和 52 个 Hook。M3.1 专项 137 项通过、2 项需设备。DeepEP W4A8
+  的 18 个 CPU 用例通过。Triton 解释器验证了 FP8 验证组的跨页、对齐与填充场景。
+  此阶段尚待实际双机图回放、精度和吞吐验证。未迁入外部编译产物或 MoRI 功能。
+
+### 2026-12-26 独立入口的量化字段
+
+首次真机启动中，Prefill 的 7 个 FP8 打包测试通过。Decode 构建专家层时，
+独立入口未注册 `SGLANG_W4A8_TPMOE_BACKEND`，导致 SlimQuant 无法读取已设置的
+`lightop`。独立入口在注册量化处理前补齐缺失字段，保留宿主已有的字段和环境取值。
+此路径不触发通用入口的 HCU 默认值替换。新增专项入口测试，双机重启后再核实权重加载。
+
+### 2026-12-26 Decode 自动选择通信模式
+
+复测中已读到 `lightop` 并完成权重加载。Decode 捕图的共享专家分支遇到组合阶段
+回调注册错误。E54 选择 `auto`，执行时解析为低延迟模式。按迁移来源检查当前实际
+分发器和接收回调状态，普通模式和未开启接收回调时仍然拒绝注册。新增覆盖注册、
+调用、移除和拒绝路径的用例。此调整只涉及 plugin，保留镜像内原始 DeepEP 库。
+
+### 2026-12-26 CP Prefill 草稿词表收集
+
+Decode 的 8 个批次捕图成功，服务启动并完成参数对照。Prefill 加载权重后，
+DSpark 分片词表收集默认探测 NVLink，在 HIP 上访问了未定义的 `pynvml`。
+MiniMax M3.1 HIP W4A8 的 DeepEP CP Prefill 解析时指定使用原生通信组收集词表，
+保留分片、精度和显式配置。覆盖非目标模型、Decode、单 CP 及非 HIP 回退。
+
+### 2026-12-26 使用 SGLang 1.0.0 的草稿 TP 上下文
+
+两个角色参数已对齐 E54，Prefill 实际选择 `NcclVocabGather`，Router 发现两个健康节点。
+首个短请求在 Decode 提交隐藏状态时触发 TP 组重复切换。1.0.0 的
+`DSparkWorkerV2._forward_decode` 已在 `_draft_context()` 中调用 `commit_hidden`，
+删除旧版本的二次包装和构造函数 Hook。入口回归检查和宿主源码契约分别验证这一边界。
+
+### 2026-12-26 MiniMax M3.1 Flash 的 PD 环境默认值
+
+在两台 8 卡 BW1101 96 GiB 上验证 TP8 EP8、CP8 Prefill 与 DP8 Decode 的
+W4A8、Mooncake、DeepEP、FP8 KV、DSpark 7+1 配置。E54 负载为 110000 输入、
+96% 热前缀、750 输出、280 RPM、1200 秒。保留模型路由权重的 FP32 精度后，
+HumanEval 为 157/164，AIME26 为 56/60，MATH-500 为 489/500。5600 次压测全部成功，
+含排空吞吐为 3451.99 token/s，TTFT P50 为 2361.57 ms，单请求 TPS P50 为 64.38。
+以上数据来自显式设置。随后用 plugin `640029c` 配合 adapter `1aeed5bc`，
+移除 Prefill 的 42 项和 Decode 的 46 项显式设置。两端各 8 个调度进程均继承对应值。
+HumanEval、AIME26、MATH-500 的 724 个样本逐条判分与显式设置一致。
+默认配置下三轮分别为 3417.65、3414.63、3454.26 token/s。16800 次请求全部成功，
+总输出除以三轮含排空耗时为 3428.75 token/s，E54 为 3423.39 token/s。
+前两轮分别低 0.17% 和 0.26%，排空耗时受低接受长度的尾部请求影响。
+合并全部请求后 TTFT P50 为 2412.80 ms，单请求 TPS P50 为 64.77。
+
+配套 adapter 的 `hcu_adapter.infra.minimax_m31_launch` 在启动进程核对模型目录名、
+配置和并行参数，并在导入 torch 前设置平台默认值。专用 `hcu_minimax_m31` 入口在选择
+Hook 前读取该模块的 `active_role`，通过 `serve_defaults` 设置模型、量化与各角色选项。
+未加载匹配的 adapter、使用通用入口、非 PD、非目标模型或 `HCU_MODEL_ENV=0` 时跳过。
+工作进程继承启动环境。环境中显式设置的值优先。需要使用原 BF16 路由时设置
+`SGLANG_OPT_USE_BF16_ROUTER_GEMM=1`。显式选择固定归约也保留 BF16 路由，
+但同时显式设置路由精度时以精度选项为准。部署脚本继续负责设备、地址、网卡与路径。
+
+运行 `python -m unittest discover -s tests -p test_minimax_m31_serve_defaults.py -v`
+检查角色隔离、显式覆盖与插件入口顺序。未验证其他量化、不同路由权重或并行规模。

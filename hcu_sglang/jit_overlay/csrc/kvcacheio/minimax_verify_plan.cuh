@@ -8,11 +8,10 @@ namespace sglang {
 namespace minimax_verify {
 
 constexpr int Page = 128;
-constexpr int Width = 8;
 constexpr int Heads = 4;
 constexpr int Top = 16;
 
-template <bool Headwise>
+template <bool Headwise, bool Wide, int Width>
 __global__ void plan_kernel(
     const int64_t* reqs, const int* real, const int* topk, const int* ends,
     const int64_t* host, const int64_t* device, int64_t* tags, int* hot,
@@ -24,8 +23,9 @@ __global__ void plan_kernel(
   constexpr int PlansPerRequest = Headwise ? Heads : 1;
   constexpr int Count = Width * HeadsPerRow * Top;
   constexpr int Threads = Headwise ? 128 : 256;
-  constexpr int Items = Count / Threads;
-  constexpr int MaxCacheSlots = Headwise ? 256 : Count;
+  static_assert(Width == 8 || (Headwise && (Width == 4 || Width == 6 || Width == 7)));
+  constexpr int Items = (Count + Threads - 1) / Threads;
+  constexpr int MaxCacheSlots = Headwise ? (Wide ? 384 : 256) : Count;
   constexpr int CacheItems = MaxCacheSlots / Threads;
   const int cache_slots = buffer_size / Page;
   using Scan = hipcub::BlockScan<int, Threads>;
@@ -74,7 +74,9 @@ __global__ void plan_kernel(
     const int j = tid * Items + i;
     const int q = j / (HeadsPerRow * Top);
     const int h = head_base + j / Top % HeadsPerRow;
-    const int logical = topk[h * head_stride + (row * Width + q) * query_stride + (j % Top) * choice_stride];
+    const int logical = j < Count
+        ? topk[h * head_stride + (row * Width + q) * query_stride + (j % Top) * choice_stride]
+        : -1;
     const bool valid = logical >= 0 && logical < map_stride &&
                        logical * Page < last && logical * Page < host_stride;
     pages[i] = valid ? logical : -1;
@@ -166,7 +168,7 @@ __global__ void plan_kernel(
     const int j = tid * Items + i;
     const int selection = j / (HeadsPerRow * Top) * Heads * Top +
                           (head_base + j / Top % HeadsPerRow) * Top + j % Top;
-    hot[row * Width * Heads * Top + selection] = out > 0 ? out : -1;
+    if (j < Count) hot[row * Width * Heads * Top + selection] = out > 0 ? out : -1;
   }
   if (tid == 0) {
     miss_count[plan_row] = total_misses;
@@ -187,7 +189,7 @@ __global__ void plan_kernel(
   }
 }
 
-template <bool Headwise = false>
+template <bool Headwise = false, bool Wide = false, int Width = 8>
 inline void plan(
     tvm::ffi::TensorView reqs, tvm::ffi::TensorView real, tvm::ffi::TensorView topk,
     tvm::ffi::TensorView ends, tvm::ffi::TensorView host_locs, tvm::ffi::TensorView device,
@@ -199,7 +201,7 @@ inline void plan(
   constexpr int PlansPerRequest = Headwise ? Heads : 1;
   constexpr int Threads = Headwise ? 128 : 256;
   host::LaunchKernel(reqs.size(0) * PlansPerRequest, Threads, gpu, 2 * map_stride * sizeof(int))(
-      plan_kernel<Headwise>, static_cast<const int64_t*>(reqs.data_ptr()),
+      plan_kernel<Headwise, Wide, Width>, static_cast<const int64_t*>(reqs.data_ptr()),
       static_cast<const int*>(real.data_ptr()), static_cast<const int*>(topk.data_ptr()),
       static_cast<const int*>(ends.data_ptr()), static_cast<const int64_t*>(host_locs.data_ptr()),
       static_cast<const int64_t*>(device.data_ptr()), static_cast<int64_t*>(tags.data_ptr()),

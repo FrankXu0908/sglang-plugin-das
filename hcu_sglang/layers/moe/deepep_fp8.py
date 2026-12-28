@@ -769,6 +769,10 @@ def around_process_int8_weights(original, method, layer):
 
 
 def around_run_moe_core(original, layer, dispatch_output, *args, **kwargs):
+    if _is_hcu and getattr(layer, "_minimax_w4a8_hipc", False):
+        from hcu_sglang.layers.moe import minimax_m31_moe
+
+        return minimax_m31_moe.run_core(layer, dispatch_output)
     if _is_hcu and getattr(getattr(layer, "quant_method", None), "hcu_ct_w4a8_hipc", False):
         from hcu_sglang.layers.moe.ct_w4a8 import run_moe_core
         return run_moe_core(layer, dispatch_output)
@@ -814,5 +818,13 @@ def register_hooks():
         around_process_int8_weights,
         HookType.AROUND,
     )
+    register_ep_runtime_hooks()
+
+
+def register_ep_runtime_hooks():
+    if not _is_hcu:
+        return
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
     HookRegistry.register("sglang.srt.layers.moe.ep_moe.layer.DeepEPMoE.__init__", around_ep_init, HookType.AROUND)
     HookRegistry.register("sglang.srt.layers.moe.ep_moe.layer.DeepEPMoE.run_moe_core", around_run_moe_core, HookType.AROUND)

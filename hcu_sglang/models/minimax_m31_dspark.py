@@ -1,41 +1,39 @@
 import logging
 import os
 import time
-from functools import cache, wraps
+from contextvars import ContextVar
+from functools import cache
 from types import FunctionType, SimpleNamespace
 
 from hcu_sglang.utils.detection import is_hcu
 
-_BASE_BACKENDS = ("none", "megamoe", "mori")
+_DEEPEP_ARCH = ContextVar("minimax_m31_dspark_deepep_arch", default=None)
 _MINIMAX_ARCHES = {"MiniMaxM3SparseForConditionalGeneration", "MiniMaxM3SparseForCausalLM"}
 _INT8_KV_ONLY = os.getenv("SGLANG_MINIMAX_DSPARK_INT8_KV_ONLY", "1") == "1"
 
 
-@cache
-def _with_deepep(original):
-    code = original.__code__
-    if code.co_consts.count(_BASE_BACKENDS) != 1:
-        raise RuntimeError("v0.5.23 DSpark DP MoE backend check has changed")
-    constants = tuple(
-        (*value, "deepep") if value == _BASE_BACKENDS else value
-        for value in code.co_consts
-    )
-    return FunctionType(
-        code.replace(co_consts=constants),
-        original.__globals__,
-        original.__name__,
-        original.__defaults__,
-        original.__closure__,
-    )
+def _dspark_dp_a2a_backends(original, architecture):
+    allowed = original(architecture)
+    if (
+        architecture == _DEEPEP_ARCH.get()
+        and architecture in _MINIMAX_ARCHES
+        and "deepep" not in allowed
+    ):
+        return (*allowed, "deepep")
+    return allowed
 
 
 def _resolve_dspark(original, server_args):
-    from sglang.srt.arg_groups.overrides import model_config_of, resolving_view
+    from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 
     cfg = resolving_view(server_args)
+    cp_prefill = (
+        getattr(cfg, "disaggregation_mode", None) == "prefill"
+        and cfg.attn_cp_size > 1
+    )
     if (
         cfg.moe_a2a_backend != "deepep"
-        or cfg.attn_dp_size <= 1
+        or (cfg.attn_dp_size <= 1 and not cp_prefill)
         or cfg.quantization != "slimquant_w4a8_marlin"
     ):
         return original(server_args)
@@ -45,7 +43,15 @@ def _resolve_dspark(original, server_args):
     arch = model_config_of(server_args).hf_config.architectures[0]
     if arch not in _MINIMAX_ARCHES or not torch.version.hip:
         return original(server_args)
-    return _with_deepep(original)(server_args)
+    if cp_prefill:
+        os.environ.setdefault("SGLANG_DSPARK_NVLINK_VOCAB_GATHER", "0")
+        if cfg.attn_dp_size <= 1:
+            return original(server_args)
+    token = _DEEPEP_ARCH.set(arch)
+    try:
+        return original(server_args)
+    finally:
+        _DEEPEP_ARCH.reset(token)
 
 
 def _minimax_hip_dspark():
@@ -106,31 +112,6 @@ def _hip_scheduler_loop(original, scheduler):
     if _minimax_hip_dspark():
         original = _with_hip_scheduler(original)
     return original(scheduler)
-
-
-def _scope_verify_hidden_commit(_result, worker, *args, **kwargs):
-    from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
-
-    if not (
-        _minimax_hip_dspark()
-        and worker._hosts_draft
-        and get_parallel().attn_dp_enabled
-        and get_disagg().disaggregation_mode in ("null", "decode")
-        and not get_memory().enable_hisparse
-        and worker.model_runner.model_config.hf_config.architectures[0]
-        in _MINIMAX_ARCHES
-    ):
-        return
-
-    executor = worker._verify_executor
-    commit_hidden = executor.commit_hidden
-
-    @wraps(commit_hidden)
-    def commit_in_draft_scope(**commit_kwargs):
-        with worker._draft_context():
-            return commit_hidden(**commit_kwargs)
-
-    executor.commit_hidden = commit_in_draft_scope
 
 
 def _draft_int8_kv_only(original, attention, hidden_states):
@@ -197,11 +178,15 @@ def _warmup_accept_output(_result, worker):
     ):
         return
 
+    capture_bs = getattr(worker.draft_model_runner.decode_cuda_graph_runner, "capture_bs", None)
+    if not capture_bs:
+        return
+
     import torch
     from sglang.kernels.ops.speculative.dspark.dspark_verify_window import BuildOutTokens
 
     start = time.monotonic()
-    max_bs = max(worker.draft_model_runner.decode_cuda_graph_runner.capture_bs)
+    max_bs = max(capture_bs)
     with torch.inference_mode():
         draft = torch.arange(max_bs * worker.gamma, device=worker.device).view(max_bs, worker.gamma)
         bonus = torch.full((max_bs,), 41, dtype=torch.int64, device=worker.device)
@@ -223,6 +208,11 @@ def register_hooks() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(
+        "sglang.srt.arg_groups.model_override_base.dspark_dp_a2a_backends",
+        _dspark_dp_a2a_backends,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
         "sglang.srt.arg_groups.speculative_hook._handle_dspark",
         _resolve_dspark,
         HookType.AROUND,
@@ -243,12 +233,6 @@ def register_hooks() -> None:
         "sglang.srt.managers.scheduler.Scheduler.run_event_loop",
         _hip_scheduler_loop,
         HookType.AROUND,
-    )
-
-    HookRegistry.register(
-        "sglang.srt.speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2.__init__",
-        _scope_verify_hidden_commit,
-        HookType.AFTER,
     )
 
     HookRegistry.register(

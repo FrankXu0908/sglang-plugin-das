@@ -41,6 +41,45 @@ set +a
 
 ## 2. 运行时配置所有权
 
+### MiniMax M3.1 Flash 请求策略与校验错误
+
+`hcu_minimax_m31` 和 `hcu` 均注册请求校验。启动前设置
+`HCU_PLUGIN_MINIMAX_M31_REQUEST_POLICY`。默认值 `auto` 依据服务配置判断
+`model_type=minimax_m3_vl` 和模型目录的末级名称 `MiniMax-M3.1-Flash`，允许大小写、
+下划线和后缀变化。设为 `1` 时只检查模型类型，设为 `0` 时保留原有校验。
+客户端的 `request.model` 不参与判断。
+
+先执行现有校验，保留已有错误。目标模型使用自适应思考，拒绝关闭思考的参数及别名。
+非空 `reasoning_effort` 支持 `low`、`medium`、`high`、`xhigh`、`max`，
+以请求顶层、请求模板、服务默认值的优先级检查实际生效的参数。
+同一开关约束 `/v1/chat/completions` 的 Pydantic 错误摘要。保持 HTTP 400 和
+`ErrorResponse` 结构，最多返回 16 条、4096 个 UTF-8 字节。摘要省略原始媒体和
+校验上下文。其他接口和模型沿用当前处理程序。Router 是否透传字段需单独核对。
+
+### MiniMax M3.1 Flash 编码媒体大小保护
+
+`HCU_PLUGIN_MINIMAX_M31_MEDIA_LIMITS` 默认关闭，`auto` 匹配 M3.1 Flash，
+`1` 允许同模型类型的重命名目录。启动前设置，启用时指定现有、可写的绝对目录
+`HCU_PLUGIN_MINIMAX_M31_MEDIA_SPOOL_DIR`。图片、视频的编码数据分别限制为 10 MiB、
+512 MiB。支持 bytes、严格 base64、data URI、本地文件和 HTTP(S)。按请求创建私有临时文件，
+在正常完成、出错和取消时等待已提交的 I/O 完成后清理。保留媒体元数据和已解码的输入。
+
+远程访问检查域名、重定向、声明长度、实际长度和总下载时间。图片和视频的 URL 超时
+默认分别为 3 秒和 10 秒。可分别通过 `HCU_PLUGIN_MINIMAX_M31_IMAGE_URL_TIMEOUT_SECONDS`
+和 `HCU_PLUGIN_MINIMAX_M31_VIDEO_URL_TIMEOUT_SECONDS` 覆盖。显式值必须为有限正数且不超过
+300 秒。未单独指定时沿用已配置的 `REQUEST_TIMEOUT`。
+
+### MiniMax M3.1 推测输出的推理 token 计数
+
+`HCU_PLUGIN_MINIMAX_M31_REASONING_BUDGET` 支持与请求策略相同的 `auto`、`0`、`1`
+模型选择规则，默认 `auto`。调度器排除超过 `max_new_tokens` 的接受尾部，在
+`Req.update_finish_state` 确认更早的 stop 或 EOS 后按实际保留的 token 重放计数。
+计数和结束判定需连续调用。若接受段长度或调用顺序变化，立即报错。
+修改时通过 [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md) 核对模型配置、
+当前 SGLang 调用顺序、输入边界及回退测试。
+
+### 配置归属
+
 | 配置来源 | 所有者 | plugin 接入原则 |
 |---|---|---|
 | `SGLANG_PLUGINS` 与框架参数 | pinned SGLang | 按该版本 loader/CLI 语义使用 |

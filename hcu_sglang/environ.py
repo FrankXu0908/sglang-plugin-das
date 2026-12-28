@@ -347,6 +347,11 @@ def _refused_by_sglang(name: str) -> bool:
     )
 
 
+def register_plugin_fields() -> None:
+    for name, (field_type, default) in _ENV_SPECS.items():
+        _install_field(name, field_type, default, replace=False)
+
+
 def register_envs() -> None:
     """Install fork-only fields and HCU-specific default overrides."""
     import os
@@ -373,8 +378,7 @@ def register_envs() -> None:
             field.name = name
             setattr(Envs, name, field)
 
-    for name, (field_type, default) in _ENV_SPECS.items():
-        _install_field(name, field_type, default, replace=False)
+    register_plugin_fields()
 
     if is_hcu():
         for name, (field_type, default) in _HCU_DEFAULT_OVERRIDES.items():

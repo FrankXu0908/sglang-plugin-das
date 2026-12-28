@@ -1,4 +1,4 @@
-"""Fixed-shape GPU page planning for MiniMax native MSA128 verify8."""
+"""Fixed-shape GPU page planning for MiniMax native MSA128 verification."""
 
 from functools import lru_cache
 import os
@@ -148,9 +148,9 @@ def _pack_plan(
     position = prefix + step
     target = tl.where(position // PAGE == left, hot_left, hot_right)
     scratch = tl.load(
-        Device + request * DEVICE_STRIDE + BUFFER_SIZE + step, mask=active, other=0
+        Device + request * DEVICE_STRIDE + BUFFER_SIZE + step, mask=target > 0, other=0
     )
-    copy = active & (target > 0) & (scratch > 0)
+    copy = (target > 0) & (scratch > 0)
     v = tl.cumsum(copy.to(tl.int32), axis=0) - 1
     tl.store(VerifySrc + row * WIDTH + v, scratch, mask=copy)
     tl.store(VerifyDst + row * WIDTH + v, target * PAGE + position % PAGE, mask=copy)
@@ -166,6 +166,7 @@ def _expand_indices(
     Device,
     HotForSelection,
     Indices,
+    VerifyCount,
     B: tl.constexpr,
     REQ_SLOTS: tl.constexpr,
     HOST_STRIDE: tl.constexpr,
@@ -181,6 +182,7 @@ def _expand_indices(
     COUNT: tl.constexpr,
     SELECTION_TILE: tl.constexpr,
     DIRECT_VERIFY_INDICES: tl.constexpr,
+    HEADWISE: tl.constexpr,
 ):
     row = tl.program_id(1)
     selection = tl.program_id(0) * SELECTION_TILE + tl.arange(0, SELECTION_TILE)
@@ -217,23 +219,78 @@ def _expand_indices(
     physical = hot[:, None] * PAGE + offset[None, :]
     if DIRECT_VERIFY_INDICES:
         # The current verify tokens already live in per-request scratch.
-        physical = tl.where(position < prefix, physical, scratch)
+        if HEADWISE:
+            physical = tl.where(position < prefix, physical, scratch)
+        else:
+            group_aligned = prefix % 32 == 0
+            physical = tl.where(group_aligned & (position >= prefix), scratch, physical)
+            tl.store(VerifyCount + row, 0, mask=(tl.program_id(0) == 0) & group_aligned)
     tl.store(Indices + indices, tl.where(valid, physical, -1))
 
 
-def _hip_stable_plan(*args, headwise=False):
+@triton.jit
+def _stage_headwise_tail(
+    Reqs, Real, TopK, Ends, Device, Indices, K, V,
+    REQ_SLOTS: tl.constexpr, DEVICE_STRIDE: tl.constexpr, BUFFER_SIZE: tl.constexpr,
+    TOP_HEAD_STRIDE: tl.constexpr, TOP_QUERY_STRIDE: tl.constexpr, TOP_CHOICE_STRIDE: tl.constexpr,
+    WIDTH: tl.constexpr,
+):
+    row = tl.program_id(0)
+    head = tl.program_id(1)
+    step = tl.program_id(2)
+    req = tl.load(Reqs + row)
+    prefix = tl.load(Ends + row * WIDTH + WIDTH - 1) - WIDTH
+    active = (row < tl.load(Real)) & (req >= 0) & (req < REQ_SLOTS) & (prefix % 32 != 0)
+    if active:
+        pos = prefix + step
+        x = tl.arange(0, 128)
+        query = row * WIDTH + x // 16
+        choice = x % 16
+        logical = tl.load(
+            TopK + head * TOP_HEAD_STRIDE + query * TOP_QUERY_STRIDE + choice * TOP_CHOICE_STRIDE,
+            mask=x < WIDTH * 16, other=-1,
+        )
+        loc = tl.load(
+            Indices + (query * 4 + head) * 2048 + choice * 128 + pos % 128,
+            mask=(x < WIDTH * 16) & (logical == pos // 128), other=-1,
+        )
+        dst = tl.max(loc, axis=0)
+        src = tl.load(Device + req * DEVICE_STRIDE + BUFFER_SIZE + step)
+        if (dst > 0) & (src > 0):
+            a = src * 512 + head * 128 + x
+            b = dst * 512 + head * 128 + x
+            tl.store(K + b, tl.load(K + a))
+            tl.store(V + b, tl.load(V + a))
+
+
+def stage_headwise_tail(reqs, real, topk, ends, device, budget, indices, k, v, *, width=8):
+    if width not in (4, 6, 7, 8) or topk.shape != (4, reqs.numel() * width, 16) or ends.numel() != reqs.numel() * width:
+        raise ValueError("Head-wise tail shape does not match verify width")
+    if indices.shape != (reqs.numel(), width, 4, 2048) or not indices.is_contiguous():
+        raise ValueError("Invalid head-wise tail index layout")
+    if k.element_size() != 1 or v.element_size() != 1:
+        raise ValueError("Real head-wise HiSparse requires byte-sized KV elements")
+    _stage_headwise_tail[(reqs.numel(), 4, width)](
+        reqs, real, topk, ends.contiguous(), device, indices,
+        k.view(torch.uint8), v.view(torch.uint8), device.size(0), device.stride(0),
+        budget, *topk.stride(), width, num_warps=1,
+    )
+
+def _hip_stable_plan(*args, headwise=False, wide=False, width=8):
     from .minimax_hisparse_jit import load_jit
 
-    return _hip_module(load_jit, headwise).plan(*args)
+    return _hip_module(load_jit, headwise, wide, width).plan(*args)
 
 
-@lru_cache(maxsize=1)
-def _hip_module(load_jit, headwise=False):
+@lru_cache(maxsize=9)
+def _hip_module(load_jit, headwise=False, wide=False, width=8):
     return load_jit(
         "minimax_verify_owner_plan",
         headwise,
+        wide,
+        width,
         cuda_files=["kvcacheio/minimax_verify_plan.cuh"],
-        cuda_wrappers=[("plan", f"minimax_verify::plan<{str(headwise).lower()}>")],
+        cuda_wrappers=[("plan", f"minimax_verify::plan<{str(headwise).lower()}, {str(wide).lower()}, {width}>")],
     )
 
 
@@ -251,9 +308,14 @@ def pack_verify_plan(
     indices_output=None,
     direct_verify_indices=False,
     headwise=False,
+    width=8,
 ):
     batch = reqs.numel()
-    width, heads, top, page = 8, 4, 16, 128
+    if width != 8 and not (headwise and width in (4, 6, 7) and os.environ.get("M31_HISPARSE_REAL_HEADWISE") == "1"):
+        raise ValueError("Short verify requires the real head-wise HIP planner")
+    if topk.shape != (4, batch * width, 16) or ends.numel() != batch * width:
+        raise ValueError("MiniMax TopK or ends do not match verify width")
+    heads, top, page = 4, 16, 128
     count = width * heads * top
     opts = {"device": reqs.device}
     hot = torch.empty((batch, count), dtype=torch.int32, **opts)
@@ -290,9 +352,20 @@ def pack_verify_plan(
         count,
     )
     ends = ends.contiguous()
+    wide = (
+        headwise
+        and buffer_size == 384 * page
+        and os.environ.get("M31_HISPARSE_REAL_HEADWISE") == "1"
+    )
+    if headwise and (
+        device.size(1) != buffer_size + page
+        or buffer_size % page
+        or tags.size(1) != heads * (buffer_size // page)
+    ):
+        raise ValueError("Head-wise staging requires one scratch page and a label per head and slot")
     use_hip = (
         page_slots is not None
-        and (plan_width * page <= buffer_size <= 256 * page if headwise else buffer_size == count * page)
+        and ((wide or plan_width * page <= buffer_size <= 256 * page) if headwise else buffer_size == count * page)
         and os.environ.get("M31_HISPARSE_HIP_STABLE_PLAN") == "1"
         and reqs.dtype == host.dtype == device.dtype == tags.dtype == torch.int64
         and topk.dtype == ends.dtype == torch.int32
@@ -319,6 +392,8 @@ def pack_verify_plan(
             verify_dst,
             verify_count,
             headwise=headwise,
+            wide=wide,
+            width=width,
         )
     else:
         _pack_plan[(batch,)](
@@ -352,9 +427,11 @@ def pack_verify_plan(
         device,
         hot,
         indices,
+        verify_count,
         *shape,
         selection_tile,
         direct_verify_indices,
+        headwise and os.environ.get("M31_HISPARSE_REAL_HEADWISE") != "1",
         num_warps=4,
     )
     return PackedPlan(

@@ -14,6 +14,23 @@ from hcu_sglang.models import minimax_m31_router as router
 
 
 class TestMiniMaxM31Router(unittest.TestCase):
+    def test_worker_installs_missing_quant_fields_before_loading_weights(self):
+        installed = Mock(side_effect=StopIteration)
+        fields = SimpleNamespace(register_plugin_fields=installed)
+        noop = SimpleNamespace(register_hooks=Mock())
+        with (
+            patch.dict(os.environ, {"SGLANG_PLUGINS": minimax_m31.ENTRY_POINT}, clear=True),
+            patch.dict(sys.modules, {"hcu_sglang.environ": fields}),
+            patch("hcu_sglang.hook_guard.register_once", side_effect=lambda fn: fn()),
+            patch.multiple(
+                models, minimax_m31_media_limits=noop, minimax_m31_reasoning_budget=noop,
+                minimax_m31_request_policy=noop, create=True,
+            ),
+            self.assertRaises(StopIteration),
+        ):
+            minimax_m31.register()
+        installed.assert_called_once_with()
+
     def test_worker_registers_batch_invariant_router_only_when_enabled(self):
         settings = {
             "SGLANG_PLUGINS": minimax_m31.ENTRY_POINT,
@@ -29,7 +46,11 @@ class TestMiniMaxM31Router(unittest.TestCase):
         with (
             patch.multiple(
                 models, minimax_m31_dspark=unrelated_hooks,
-                minimax_m31_seq_lens=unrelated_hooks, create=True,
+                minimax_m31_seq_lens=unrelated_hooks,
+                minimax_m31_media_limits=unrelated_hooks,
+                minimax_m31_reasoning_budget=unrelated_hooks,
+                minimax_m31_request_policy=unrelated_hooks,
+                create=True,
             ),
             patch.object(eplb, "minimax_m31", unrelated_hooks, create=True),
             patch.dict(sys.modules, {"sglang.srt.plugins.hook_registry": hook_module}),
@@ -46,6 +67,7 @@ class TestMiniMaxM31Router(unittest.TestCase):
                     hook_module.HookRegistry = registry = Mock()
                     with patch.dict(os.environ, settings | overrides, clear=True):
                         minimax_m31.register()
+                        self.assertEqual(os.environ["SGLANG_HTTP_SERVER_APP_PATH"], "hcu_sglang.http_worker:app")
                     if expected is None:
                         registry.register.assert_not_called()
                     else:
@@ -55,6 +77,22 @@ class TestMiniMaxM31Router(unittest.TestCase):
                         self.assertIs(hook.func, router._compute_router_logits)
                         self.assertIs(hook.keywords["batch_invariant"], expected)
                         self.assertEqual(kind, "around")
+
+    def test_worker_preserves_explicit_app_and_ignores_other_entry_points(self):
+        for plugins in ("hcu", "hcu,hcu_minimax_m31", "hcu_minimax_m31"):
+            env = {"SGLANG_PLUGINS": plugins, "SGLANG_HTTP_SERVER_APP_PATH": "custom:app"}
+            with (
+                self.subTest(plugins=plugins),
+                patch.dict(os.environ, env, clear=True),
+                patch("hcu_sglang.hook_guard.register_once", side_effect=lambda fn: fn()) as register,
+                patch.dict(os.environ, {"HCU_PLUGIN_MINIMAX_M31_QUANT": "0"}),
+                patch.dict(sys.modules, {
+                    "sglang.srt.plugins.hook_registry": SimpleNamespace(HookRegistry=Mock(), HookType=Mock())
+                }),
+            ):
+                minimax_m31.register()
+                self.assertEqual(os.environ["SGLANG_HTTP_SERVER_APP_PATH"], "custom:app")
+                self.assertEqual(register.call_count, int(plugins == "hcu_minimax_m31"))
 
     def test_invariant_mode_uses_the_fixed_reduction_for_small_and_large_batches(self):
         weight = self.fake_tensor((128, 6144))

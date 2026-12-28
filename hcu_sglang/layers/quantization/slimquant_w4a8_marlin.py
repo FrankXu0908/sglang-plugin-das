@@ -1531,7 +1531,8 @@ class SlimQuantW4A8Int8MarlinMoEMethod:
             if self.use_deepep:
                 from deepgemm import pack_w4a8_moe_hipc_weight
 
-                if _is_hcu and get_bool_env_var("SGLANG_USE_W4A8_CONTIGUOUS_HIPC"):
+                minimax_ep = _is_hcu and get_bool_env_var("HCU_PLUGIN_MINIMAX_M31_DEEPEP")
+                if _is_hcu and not minimax_ep and get_bool_env_var("SGLANG_USE_W4A8_CONTIGUOUS_HIPC"):
                     from hcu_sglang.layers.moe.deepep_w4a8 import pad_contiguous_hipc_weights
 
                     pad_contiguous_hipc_weights(layer)
@@ -1560,16 +1561,17 @@ class SlimQuantW4A8Int8MarlinMoEMethod:
                     # gate-landing: minimax-M3.1 DeepEP dispatcher wiring
                     # (proj line #82) — replaces the HIPC config path when
                     # the m31 opt-in env is set.
-                    if get_bool_env_var("HCU_PLUGIN_MINIMAX_M31_DEEPEP"):
+                    if minimax_ep:
                         from hcu_sglang.layers.moe.minimax_m31_moe import configure_dispatcher
 
                         configure_dispatcher(layer)
-                    masked = get_bool_env_var("SGLANG_USE_W4A8_MASKED_HIPC")
-                    contiguous = get_bool_env_var("SGLANG_USE_W4A8_CONTIGUOUS_HIPC")
-                    if masked or contiguous:
-                        from hcu_sglang.layers.moe.deepep_w4a8 import configure_hipc
+                    else:
+                        masked = get_bool_env_var("SGLANG_USE_W4A8_MASKED_HIPC")
+                        contiguous = get_bool_env_var("SGLANG_USE_W4A8_CONTIGUOUS_HIPC")
+                        if masked or contiguous:
+                            from hcu_sglang.layers.moe.deepep_w4a8 import configure_hipc
 
-                        configure_hipc(layer, masked=masked, contiguous=contiguous)
+                            configure_hipc(layer, masked=masked, contiguous=contiguous)
             else:
                 # mxfp4_to_int4.py packs (even_k << 4) | odd_k with two's
                 # complement nibbles and stores scale/16 (the legacy lightop
