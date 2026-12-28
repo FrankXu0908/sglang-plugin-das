@@ -119,7 +119,7 @@ def _run_denoising_full_loop(original, stage, batch, server_args):
     from hcu_sglang.multimodal_gen.minimax_h3_ipc import request_scope
 
     try:
-        with request_scope():
+        with request_scope(stage):
             return original(stage, batch, server_args)
     finally:
         if _A2A_STAGING_BUFFERS:

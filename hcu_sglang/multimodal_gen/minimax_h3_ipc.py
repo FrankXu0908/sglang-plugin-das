@@ -15,7 +15,6 @@ from hcu_sglang.multimodal_gen.minimax_h3_outproj import try_outproj
 
 _LOG = logging.getLogger(__name__)
 _CURRENT = ContextVar("h3_ipc", default=None)
-_ROWS = (9456, 27312)
 _TIMEOUT_MS = 60_000
 _WIDTHS = (10752, 3584, 5376, 5376)
 _P = C.c_void_p
@@ -91,7 +90,11 @@ class _Channel:
 
 
 class _Workspace:
-    def __init__(self, lib, group, rank, stream):
+    def __init__(self, lib, group, rank, stream, stage=None):
+        self.stage = stage
+        self.capacity = 0
+        self.pending = []
+        self.bypass = False
         self.lib = lib
         self.group = group
         self.rank = rank
@@ -109,7 +112,7 @@ class _Workspace:
             raise RuntimeError("HIP wall clock frequency unavailable")
         self.timeout_ticks = khz * _TIMEOUT_MS
         handles = bytearray()
-        for flags, size in enumerate((2 * max(_ROWS) * sum(_WIDTHS), 2048)):
+        for flags, size in enumerate((2 * self.capacity * sum(_WIDTHS), 2048)):
             ptr = _P()
             handle = C.create_string_buffer(128)
             status = self.lib.h3_ipc_alloc(C.byref(ptr), handle, size, flags)
@@ -142,14 +145,25 @@ class _Workspace:
                 self.destinations.append((_P * 4)(*(data[r] + offset for r in sp)))
             else:
                 self.remote.append(data[self.rank ^ 1] + offset)
-            size = max(_ROWS) * width * 2
+            size = self.capacity * width * 2
             device = torch.device("cuda", self.rank)
             storage = torch._C._construct_storage_from_data_pointer(
                 data[self.rank] + offset, device, size
             )
             tensor = torch.empty(0, dtype=torch.bfloat16, device=device)
-            self.views.append(tensor.set_(storage, 0, (max(_ROWS), width), (width, 1)))
+            self.views.append(tensor.set_(storage, 0, (self.capacity, width), (width, 1)))
             offset += size
+
+    def reserve(self, rows):
+        if rows <= self.capacity:
+            return True
+        if self.started:
+            self.close()
+        self.capacity = rows
+        if self.initialize():
+            return True
+        self.close()
+        return False
 
     def initialize(self):
         self.started = True
@@ -172,6 +186,7 @@ class _Workspace:
     def close(self):
         torch.cuda.synchronize()
         dist.barrier(group=self.group)
+        self.capacity = 0
         self.views.clear()
         errors = [self.lib.h3_ipc_close(p, 0) for p in self.mapped]
         dist.barrier(group=self.group)
@@ -281,7 +296,7 @@ def _parameters(block, x, kw):
 
     if (
         type(block) is not dit.MiniMaxH3DiTBlock
-        or not isinstance(x, torch.Tensor) or x.ndim != 2 or x.shape[0] not in _ROWS
+        or not isinstance(x, torch.Tensor) or x.ndim != 2
         or not ops._ACTIVE.get() or x.shape[1] != 5376
         or not kw.get("ulysses_active") or kw.get("ring_active")
         or kw.get("subblock_sparse_query_block_mask") is not None
@@ -340,7 +355,7 @@ def _supported(lib, rank):
 
 
 @contextmanager
-def request_scope():
+def request_scope(stage=None):
     if (
         not torch.version.hip or not dist.is_initialized() or dist.get_world_size() != 8
         or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()
@@ -363,7 +378,7 @@ def request_scope():
         _LOG.warning("MiniMax-H3 IPC unavailable for this deployment")
         yield
         return
-    workspace = _Workspace(lib, group, rank, torch.cuda.current_stream().cuda_stream)
+    workspace = _Workspace(lib, group, rank, torch.cuda.current_stream().cuda_stream, stage)
     token = _CURRENT.set(workspace)
     try:
         yield
@@ -375,6 +390,33 @@ def request_scope():
             _LOG.info("MiniMax-H3 IPC completed %d blocks", workspace.blocks)
 
 
+def _plan(stage, first, x, kw):
+    transformer = getattr(stage, "transformer", None)
+    model = getattr(transformer, "model", transformer)
+    layers = getattr(model, "blocks", None)
+    tables = kw.get("block_adaln_params")
+    if (
+        not layers or layers[0] is not first
+        or tables is None or len(tables) != len(layers)
+        or kw.get("adaln_params") is not None
+    ):
+        return []
+    plan = []
+    for index, layer in enumerate(layers):
+        if (
+            getattr(layer, "layer_index", None) != index
+            or not getattr(layer, "_hcu_bf16_ops", False)
+            or layer._forward_pre_hooks or layer._forward_hooks
+        ):
+            return []
+        params = _parameters(layer, x, kw)
+        if params is None:
+            return []
+        plan.append((layer, params))
+    plan.reverse()
+    return plan
+
+
 def try_block(block, x, kw):
     workspace = _CURRENT.get()
     if (
@@ -382,14 +424,27 @@ def try_block(block, x, kw):
         or torch.cuda.is_current_stream_capturing()
     ):
         return None
-    params = None
-    if torch.cuda.current_stream().cuda_stream == workspace.stream:
-        params = _parameters(block, x, kw)
-    key = ((block.layer_index + 1) << 32) | x.shape[0] if params is not None else 0
-    if not _agree(workspace.group, key):
-        return None
-    if not workspace.views and not workspace.initialize():
-        _CURRENT.set(None)
-        workspace.close()
-        return None
+    if not workspace.pending:
+        if workspace.bypass and block.layer_index != 0:
+            return None
+        plan = []
+        if torch.cuda.current_stream().cuda_stream == workspace.stream:
+            plan = _plan(workspace.stage, block, x, kw)
+        key = (len(plan) << 32) | x.shape[0] if plan else 0
+        workspace.bypass = not _agree(workspace.group, key)
+        if workspace.bypass:
+            return None
+        if not workspace.reserve(x.shape[0]):
+            _CURRENT.set(None)
+            return None
+        workspace.pending = plan
+        workspace.hidden = x
+    expected, params = workspace.pending.pop()
+    if (
+        expected is not block or workspace.hidden is not x
+        or torch.cuda.current_stream().cuda_stream != workspace.stream
+    ):
+        raise RuntimeError("MiniMax-H3 IPC block sequence, hidden state or stream changed")
+    if not workspace.pending:
+        workspace.hidden = None
     return workspace.forward(block, x, params, kw)

@@ -66,6 +66,7 @@ class H3IPCTests(unittest.TestCase):
     def test_timeout_uses_device_wall_clock(self):
         lib = Mock()
         ws = ipc._Workspace(lib, "world", 3, 11)
+        ws.capacity = 18384
         lib.h3_ipc_clock_khz.return_value = 0
         with self.assertRaisesRegex(RuntimeError, "wall clock"):
             ws._allocate()
@@ -76,20 +77,92 @@ class H3IPCTests(unittest.TestCase):
             ws._allocate()
         lib.h3_ipc_clock_khz.assert_called_with(3)
         self.assertEqual(ws.timeout_ticks, 1_500_000_000)
+        sizes = [call.args[2] for call in lib.h3_ipc_alloc.call_args_list]
+        self.assertEqual(sizes, [18384 * 2 * (10752 + 3584 + 5376 * 2), 2048])
+
+    def test_reserve_grows_only_between_stacks(self):
+        ws = ipc._Workspace(Mock(), "world", 0, 11)
+        with patch.object(ws, "initialize", return_value=True) as init, patch.object(ws, "close") as close:
+            self.assertTrue(ws.reserve(9440))
+            ws.started = True
+            self.assertTrue(ws.reserve(9440))
+            self.assertTrue(ws.reserve(9000))
+            init.assert_called_once()
+            close.assert_not_called()
+            self.assertTrue(ws.reserve(27328))
+            self.assertEqual(ws.capacity, 27328)
+            self.assertEqual(init.call_count, 2)
+            close.assert_called_once()
+            init.return_value = False
+            self.assertFalse(ws.reserve(32769))
+            self.assertEqual(close.call_count, 3)
+
+    def _stack(self, count):
+        layers = [
+            SimpleNamespace(layer_index=i, _hcu_bf16_ops=True, _forward_hooks={}, _forward_pre_hooks={})
+            for i in range(count)
+        ]
+        stage = SimpleNamespace(transformer=SimpleNamespace(model=SimpleNamespace(blocks=layers)))
+        ws = ipc._Workspace(Mock(), "world", 0, 11, stage)
+        ws.forward = Mock(side_effect=lambda layer, x, params, kw: x)
+        ws.reserve = Mock(return_value=True)
+        token = ipc._CURRENT.set(ws)
+        self.addCleanup(ipc._CURRENT.reset, token)
+        for obj, name, result in (
+            (torch.cuda, "is_current_stream_capturing", False),
+            (torch.cuda, "current_stream", SimpleNamespace(cuda_stream=11)),
+            (ipc, "_parameters", object()),
+        ):
+            context = patch.object(obj, name, return_value=result)
+            context.start()
+            self.addCleanup(context.stop)
+        return ws, layers, {"block_adaln_params": ((),) * count}
+
+    def test_one_vote_for_all_fifty_layers(self):
+        ws, layers, kw = self._stack(50)
+        with patch.object(ipc, "_agree", return_value=True) as vote:
+            for n in (9440, 9457, 18384, 27328):
+                x = torch.empty(n, 1)
+                for layer in layers:
+                    self.assertIs(ipc.try_block(layer, x, kw), x)
+                vote.assert_called_once_with(ws.group, (50 << 32) | n)
+                ws.reserve.assert_called_once_with(n)
+                self.assertFalse(ws.pending)
+                vote.reset_mock()
+                ws.reserve.reset_mock()
 
     def test_one_rank_vetoes_before_allocation(self):
-        layer = SimpleNamespace(layer_index=0)
-        workspace = Mock(stream=11)
-        token = ipc._CURRENT.set(workspace)
-        self.addCleanup(ipc._CURRENT.reset, token)
-        with patch.object(ipc, "_parameters", return_value=object()), patch.object(
-            torch.cuda, "is_current_stream_capturing", return_value=False
-        ), patch.object(
-            torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=11)
-        ), patch.object(ipc.dist, "all_reduce", side_effect=lambda t, **kw: t[0].zero_()):
-            self.assertIsNone(ipc.try_block(layer, torch.empty(9456, 1), {}))
-        workspace.initialize.assert_not_called()
-        workspace.forward.assert_not_called()
+        ws, layers, kw = self._stack(3)
+        x = torch.empty(18384, 1)
+        with patch.object(ipc.dist, "all_reduce", side_effect=lambda t, **kw: t[0].zero_()) as vote:
+            for layer in layers:
+                self.assertIsNone(ipc.try_block(layer, x, kw))
+            vote.assert_called_once()
+        ws.reserve.assert_not_called()
+        ws.forward.assert_not_called()
+
+    def test_last_layer_veto_falls_back_then_retries_next_stack(self):
+        ws, layers, kw = self._stack(3)
+        x = torch.empty(9456, 1)
+        layers[-1]._hcu_bf16_ops = False
+        with patch.object(ipc, "_agree", side_effect=lambda group, key: key > 0) as vote:
+            for layer in layers:
+                self.assertIsNone(ipc.try_block(layer, x, kw))
+            vote.assert_called_once_with(ws.group, 0)
+            ws.reserve.assert_not_called()
+            layers[-1]._hcu_bf16_ops = True
+            for layer in layers:
+                self.assertIs(ipc.try_block(layer, x, kw), x)
+            self.assertEqual(vote.call_count, 2)
+
+    def test_mid_stack_order_change_cannot_fall_back_locally(self):
+        ws, layers, kw = self._stack(3)
+        x = torch.empty(9456, 1)
+        with patch.object(ipc, "_agree", return_value=True) as vote:
+            self.assertIs(ipc.try_block(layers[0], x, kw), x)
+            with self.assertRaisesRegex(RuntimeError, "block sequence"):
+                ipc.try_block(layers[2], x, kw)
+            vote.assert_called_once()
 
     def test_partial_setup_releases_mappings_before_allocations(self):
         lib = Mock()
