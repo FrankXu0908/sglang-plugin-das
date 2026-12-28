@@ -99,7 +99,10 @@ class H3IPCTests(unittest.TestCase):
 
     def _stack(self, count):
         layers = [
-            SimpleNamespace(layer_index=i, _hcu_bf16_ops=True, _forward_hooks={}, _forward_pre_hooks={})
+            SimpleNamespace(
+                layer_index=i, _hcu_bf16_ops=True, _forward_hooks={}, _forward_pre_hooks={},
+                attn=SimpleNamespace(qkv_proj=object()),
+            )
             for i in range(count)
         ]
         stage = SimpleNamespace(transformer=SimpleNamespace(model=SimpleNamespace(blocks=layers)))
@@ -130,6 +133,31 @@ class H3IPCTests(unittest.TestCase):
                 self.assertFalse(ws.pending)
                 vote.reset_mock()
                 ws.reserve.reset_mock()
+
+    def test_pipeline_disagreement_vetoes_before_ipc(self):
+        ws, layers, kw = self._stack(2)
+        ws.pipeline = object()
+        x = torch.empty(9456, 1)
+        with patch.object(ipc.pipeline, "enabled", return_value=True), patch.object(
+            ipc, "_agree", return_value=False
+        ) as vote:
+            for layer in layers:
+                self.assertIsNone(ipc.try_block(layer, x, kw))
+            vote.assert_called_once_with(ws.group, (2 << 32) | (1 << 24) | 9456)
+        ws.reserve.assert_not_called()
+        ws.forward.assert_not_called()
+
+    def test_missing_ready_kernel_keeps_original_ipc(self):
+        ws, layers, kw = self._stack(2)
+        x = torch.empty(9456, 1)
+        with patch.object(ipc.pipeline, "enabled", return_value=True), patch.object(
+            ipc.pipeline, "load_kernel", return_value=None
+        ), patch.object(ipc, "_agree", return_value=True) as vote:
+            for layer in layers:
+                self.assertIs(ipc.try_block(layer, x, kw), x)
+            vote.assert_called_once_with(ws.group, (2 << 32) | 9456)
+        self.assertFalse(ws.use_qkv_pipeline)
+        self.assertEqual(ws.forward.call_count, 2)
 
     def test_one_rank_vetoes_before_allocation(self):
         ws, layers, kw = self._stack(3)

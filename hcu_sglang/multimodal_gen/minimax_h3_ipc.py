@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 
 from hcu_sglang.multimodal_gen import minimax_h3_bf16_ops as ops
+from hcu_sglang.multimodal_gen import minimax_h3_pipeline as pipeline
 from hcu_sglang.multimodal_gen.minimax_h3_gemm import try_gemm
 from hcu_sglang.multimodal_gen.minimax_h3_outproj import try_outproj
 
@@ -104,6 +105,8 @@ class _Workspace:
         self.mapped = []
         self.views = []
         self.blocks = 0
+        self.pipeline = None
+        self.use_qkv_pipeline = False
         self.started = False
 
     def _allocate(self):
@@ -202,15 +205,18 @@ class _Workspace:
 
     def attention(self, attention, hidden, kw):
         n = hidden.shape[0]
-        qkv, _ = attention.qkv_proj(hidden)
-        if qkv.shape != (n, 10752) or not qkv.is_contiguous() or qkv.dtype != hidden.dtype:
-            raise RuntimeError("Unexpected MiniMax-H3 QKV layout")
-        q, k, v = qkv.split(3584, dim=-1)
-        ops._launch(
-            self.lib.h3_ipc_qpack,
-            (q, k, v, attention.q_norm.weight, attention.k_norm.weight, *kw["rope_cache"]),
-            self.destinations[0], self.sp.rank, n, attention.q_norm.eps,
-        )
+        if self.use_qkv_pipeline:
+            self.pipeline.qkv(self, attention, hidden, kw["rope_cache"])
+        else:
+            qkv, _ = attention.qkv_proj(hidden)
+            if qkv.shape != (n, 10752) or not qkv.is_contiguous() or qkv.dtype != hidden.dtype:
+                raise RuntimeError("Unexpected MiniMax-H3 QKV layout")
+            q, k, v = qkv.split(3584, dim=-1)
+            ops._launch(
+                self.lib.h3_ipc_qpack,
+                (q, k, v, attention.q_norm.weight, attention.k_norm.weight, *kw["rope_cache"]),
+                self.destinations[0], self.sp.rank, n, attention.q_norm.eps,
+            )
         self.sp.wait(self.lib, self.event, self.stream)
         q, k, v = self.views[0][:n].view(4 * n, 7, 384).split(128, dim=-1)
         out = attention._attention_impl.forward_varlen(
@@ -430,7 +436,13 @@ def try_block(block, x, kw):
         plan = []
         if torch.cuda.current_stream().cuda_stream == workspace.stream:
             plan = _plan(workspace.stage, block, x, kw)
-        key = (len(plan) << 32) | x.shape[0] if plan else 0
+        use_qkv = pipeline.enabled(plan, x.shape[0], workspace.lib) if plan else False
+        if use_qkv and workspace.pipeline is None:
+            kernel = pipeline.load_kernel(workspace.rank)
+            if kernel is not None:
+                workspace.pipeline = pipeline.Pipeline(workspace, kernel)
+        workspace.use_qkv_pipeline = use_qkv and workspace.pipeline is not None
+        key = (len(plan) << 32) | (workspace.use_qkv_pipeline << 24) | x.shape[0] if plan else 0
         workspace.bypass = not _agree(workspace.group, key)
         if workspace.bypass:
             return None

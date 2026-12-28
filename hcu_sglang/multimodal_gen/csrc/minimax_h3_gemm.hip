@@ -116,14 +116,14 @@ __device__ __forceinline__ void preload(Panel a, Panel b) {
     tl::cp_async_commit();
 }
 
-template <int N, int K, int Lda = K, int TailPanel = 0>
+template <int N, int K, int Lda = K, int TailPanel = 0, bool Notify = false>
 __device__ __forceinline__ void gemm(
     const bfloat16_t* __restrict__ x, const bfloat16_t* __restrict__ w,
-    bfloat16_t* __restrict__ y, int rows) {
+    bfloat16_t* __restrict__ y, int rows, unsigned* ready = nullptr) {
     static_assert(N % Tile == 0 && K % (2 * BlockK) == 0 && Lda >= K);
     constexpr int Stages = K / BlockK;
     extern __shared__ __align__(1024) bfloat16_t lds[];
-    dim3 tile = tl::rasterization2DRow<5>();
+    dim3 tile = tl::rasterization2DRow<Notify ? 4 : 5>();
     if constexpr (TailPanel != 0) {
         if (rows & 15)
             tile = tl::rasterization2DRow<TailPanel>();
@@ -166,6 +166,12 @@ __device__ __forceinline__ void gemm(
         tl::hcu_buffer_store_impl<unsigned short, 1>(
             value, dst, (row * N + col) * sizeof(bfloat16_t), 0);
     }
+    if constexpr (Notify) {
+        __threadfence();
+        __syncthreads();
+        if (!tid)
+            __hip_atomic_fetch_add(ready + tile.y * 16, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    }
 }
 }
 
@@ -207,4 +213,9 @@ extern "C" __global__ void __launch_bounds__(512) minimax_h3_fc2_single(
 extern "C" __global__ void __launch_bounds__(512) minimax_h3_fc2_single_strided(
     const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows) {
     gemm<5376, 14336, 28672, 3>(x, w, y, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(512) minimax_h3_qkv_ready(
+    const bfloat16_t* x, const bfloat16_t* w, bfloat16_t* y, int rows, unsigned* ready) {
+    gemm<10752, 5376, 5376, 0, true>(x, w, y, rows, ready);
 }
