@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 from hcu_sglang.utils.detection import is_hcu
 
 _K3_NAMES = {
@@ -28,6 +30,38 @@ def normalize_k3_config(raw):
         "causal": True,
         **(raw.get("dflash_config") or {}),
     }
+    return config
+
+
+def normalize_k31_config(raw):
+    """Unwrap only Inferact's Kimi K3.1 Pro speculators checkpoint."""
+    if raw.get("speculators_model_type") != "dspark" or raw.get("model_type"):
+        return None
+    verifier = (raw.get("speculators_config") or {}).get("verifier") or {}
+    layer = raw.get("transformer_layer_config") or {}
+    if (
+        verifier.get("architectures") != ["KimiK31ForConditionalGeneration"]
+        or raw.get("architectures") != ["DSparkDraftModel"]
+        or layer.get("model_type") != "qwen3"
+    ):
+        return None
+
+    # The released verifier has 93 blocks. HF hidden states include the
+    # embedding at index zero, whereas SGLang captures block outputs.
+    depth = raw.get("target_num_hidden_layers") or 93
+    taps = raw.get("aux_hidden_state_layer_ids")
+    if not taps or not all(isinstance(i, int) and 1 <= i <= depth for i in taps):
+        raise ValueError("Invalid Kimi K3.1 DSpark aux_hidden_state_layer_ids")
+    config = deepcopy({**layer, **raw})
+    config.pop("transformer_layer_config")
+    config.pop("auto_map", None)
+    config.update(
+        num_target_layers=depth,
+        target_num_hidden_layers=depth,
+        target_hidden_size=raw.get("target_hidden_size") or layer["hidden_size"],
+        target_layer_ids=[i - 1 for i in taps],
+        dflash_config={"causal": raw.get("full_attention_causal", True)},
+    )
     return config
 
 

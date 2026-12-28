@@ -1,6 +1,9 @@
-"""HCU DeepSeek V4.1 checkpoint normalization for the pinned official API."""
+"""HCU checkpoint normalization for the pinned official API."""
+
 from __future__ import annotations
+
 from hcu_sglang.utils.detection import is_hcu
+
 
 def _per_channel_fp8_as_compressed_tensors(quant_config):
     """FP8-Channel checkpoints declare {"quant_method": "fp8", "is_per_channel": true}
@@ -44,6 +47,7 @@ def _per_channel_fp8_as_compressed_tensors(quant_config):
         "ignore": ["re:.*attn.wo_a.*"],
     }
 
+
 def after_normalize_deepseek_v41_config(result, values):
     if is_hcu() and "quantization_config" in result:
         result = dict(result)
@@ -53,8 +57,46 @@ def after_normalize_deepseek_v41_config(result, values):
     return result
 
 
+def around_parse(original, self, model, trust_remote_code, revision=None, **kwargs):
+    """Share one raw-config read and parser hook across released formats."""
+    from transformers import PretrainedConfig
+
+    from hcu_sglang.models.dspark import normalize_k31_config
+
+    try:
+        raw, unused = PretrainedConfig.get_config_dict(
+            model, revision=revision, **kwargs
+        )
+    except OSError:
+        return original(self, model, trust_remote_code, revision=revision, **kwargs)
+
+    normalized = normalize_k31_config(raw)
+    if normalized is not None:
+        from sglang.srt.hf_transformers import get_hf_text_config
+        from transformers import Qwen3Config
+
+        config = Qwen3Config.from_dict(normalized, **unused)
+        # Run the same RoPE compatibility normalization as the HF parser.
+        get_hf_text_config(config)
+    else:
+        from importlib import import_module
+
+        from hcu_sglang.models.qwen import released_config
+
+        if raw.get("model_type") != released_config.MODEL_TYPE:
+            return original(self, model, trust_remote_code, revision=revision, **kwargs)
+        qwen4_exp = import_module("sglang.srt.configs.qwen4_exp")
+        if hasattr(qwen4_exp, "normalize_qwen4_config_dict"):
+            return original(self, model, trust_remote_code, revision=revision, **kwargs)
+        normalized = released_config.normalize_released_config(raw)
+        config = qwen4_exp.Qwen4ExpConfig.from_dict(normalized, **unused)
+    config._name_or_path = str(model)
+    return config
+
+
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
     HookRegistry.register(
         "sglang.srt.configs.deepseek_v41.normalize_deepseek_v41_config",
         after_normalize_deepseek_v41_config,
@@ -64,3 +106,8 @@ def register_hooks():
         from hcu_sglang.models.qwen import released_config
 
         released_config.register_hooks()
+        HookRegistry.register(
+            "sglang.srt.hf_transformers.config.HfModelConfigParser.parse",
+            around_parse,
+            HookType.AROUND,
+        )

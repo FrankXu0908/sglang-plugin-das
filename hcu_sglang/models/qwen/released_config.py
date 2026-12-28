@@ -22,7 +22,6 @@ Two checkpoint dialects differ from what this build registers natively:
 
 from copy import deepcopy
 
-
 MODEL_TYPE = "qwen4_moe"
 ARCHITECTURE = "Qwen4MoeForConditionalGeneration"
 
@@ -124,32 +123,8 @@ def normalize_released_config(raw):
     return normalized
 
 
-def around_parse(original, self, model, trust_remote_code, revision=None, **kwargs):
-    from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig
-    from transformers import PretrainedConfig
-
-    try:
-        raw, unused_kwargs = PretrainedConfig.get_config_dict(
-            model, revision=revision, **kwargs
-        )
-    except OSError:
-        return original(
-            self, model, trust_remote_code, revision=revision, **kwargs
-        )
-    normalized = normalize_released_config(raw)
-    if normalized is None:
-        return original(
-            self, model, trust_remote_code, revision=revision, **kwargs
-        )
-
-    config = Qwen4ExpConfig.from_dict(normalized, **unused_kwargs)
-    config._name_or_path = str(model)
-    return config
-
-
 def register_hooks():
     from sglang.srt.configs import qwen4_exp
-    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from transformers import AutoConfig
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
@@ -168,9 +143,3 @@ def register_hooks():
 
     if MODEL_TYPE not in CONFIG_MAPPING:
         AutoConfig.register(MODEL_TYPE, Qwen4MoeConfig)
-
-    HookRegistry.register(
-        "sglang.srt.hf_transformers.config.HfModelConfigParser.parse",
-        around_parse,
-        HookType.AROUND,
-    )

@@ -4,8 +4,7 @@
 import sys
 from types import ModuleType, SimpleNamespace
 
-import pytest
-
+from hcu_sglang import configs
 from hcu_sglang.models.qwen import released_config
 
 
@@ -69,7 +68,7 @@ def test_parse_routes_the_original_and_released_config(monkeypatch):
     monkeypatch.setitem(sys.modules, "sglang.srt.configs.qwen4_exp", plugin_config)
 
     parser = object()
-    config = released_config.around_parse(
+    config = configs.around_parse(
         original, parser, "repo/model", True, **input_kwargs
     )
     assert config._name_or_path == "repo/model"
@@ -77,7 +76,7 @@ def test_parse_routes_the_original_and_released_config(monkeypatch):
     assert original_calls == []
 
     raw = _flash_next()
-    assert released_config.around_parse(
+    assert configs.around_parse(
         original, parser, "repo/model", True, **input_kwargs
     ) == "original"
     assert original_calls == [(
