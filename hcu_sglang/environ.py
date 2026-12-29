@@ -251,6 +251,8 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_FIX_MTP_HC_HIDDEN": (EnvBool, False),
     "SGLANG_HACK_SKIP_FP4_FP8_GEMM": (EnvBool, False),
     "SGLANG_HCU_MEGA_MOE_RUNTIME": (EnvStr, "deep_gemm"),
+    "SGLANG_HCU_DSV41_DP8_MEGAMOE_VISION": (EnvBool, False),
+    "SGLANG_HCU_DSV41_CP8_MEGAMOE_VISION": (EnvBool, False),
     "SGLANG_K3_DENSE_MLP_ATTN_TP": (EnvBool, False),
     "SGLANG_K3_SHARED_EXPERTS_ATTN_TP": (EnvBool, False),
     # HCU FA page-major KV layout: opt-in only. 2026-11 reversed the 2025

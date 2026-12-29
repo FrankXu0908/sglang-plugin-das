@@ -106,6 +106,8 @@
 
 - [2026-12-24 跨 DP Decode Graph 准入与 DeepEP 状态](#2026-12-24-跨-dp-decode-graph-准入与-deepep-状态)
 
+- [2026-12-28 DeepSeek-V4.1 单机 DP8 与 CP8 的 MegaMoE 视觉输入](#2026-12-28-deepseek-v41-单机-dp8-与-cp8-的-megamoe-视觉输入)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -8412,6 +8414,32 @@ SGLang 1.0.0 已提供 `DPShutdownVote`，旧的 prefill 同步入口在该版�
 验证基线为 `4a4a984e`。容器内安装的 HCU 插件版本为 `1.0.0+hcu.2612251939.g7e5016.sglang1.0.0`，其 Indexer 与本地修改前的 SHA-256 均为 `cfd21e2fa85419be7eff8482a0c2ef26c2d3b53a679f6d7c5cbaa352519fd8e2`。在 gfx936 上使用 LightOp 0.6.0（`6db7fc`）的真实 BF16 MQA，固定 32 个头、头维度 128，注入首次分配异常。用 PyTorch TopK 比较恢复结果与整块输出。Q=2112、K=65536 时，首次 2048 行回退到 1024 行，logits 及 Top 2048 完全一致。Q=64、K=4096 时，最大绝对误差为 1.53e-5，所有行的索引集合一致，3 行的排序有差别。该检查未覆盖真实内存碎片和融合 TopK 的全部输入。
 
 本地执行 `python -m unittest discover -s tests -p 'test_mqa*.py'`，22 项通过，含 13 项新的预算与回退测试。
+
+## 2026-12-28 DeepSeek-V4.1 单机 DP8 与 CP8 的 MegaMoE 视觉输入
+
+单机 IFB 使用 MegaMoE 时，V4.1 会跳过视觉编码器。将主分支 #414 的 DP8 开关移植到 1.0.0，并为 CP8 的交错切分新增独立开关。两者均默认关闭，仅适用于 HCU 上 PP1、TP8、EP8 和 DeepGEMM MegaMoE 的组合。
+
+- Attention DP8、CP1 使用 `SGLANG_HCU_DSV41_DP8_MEGAMOE_VISION=1`。
+- Attention DP1、CP8 使用 `SGLANG_HCU_DSV41_CP8_MEGAMOE_VISION=1`，同时指定 `--enable-prefill-cp --cp-strategy interleave`。
+
+`hcu_sglang/environ.py` 注册开关。`current_v4/execution/core.py` 在单机拓扑检查时按配置加载视觉塔，仍在 CP 切分前生成图像嵌入。主模型首次加载权重时检查视觉编码器、投影、图像参数和视觉路由偏置。缺失时启动失败。保留原有分离部署、其他通信后端和草稿模型加载逻辑。
+
+单机 8 × 144 GiB HCU 使用 DeepSeek-V4.1-Flash-1214 Channel FP8 W8A8，在 SGLang 1.0.0 镜像内仅替换上述两个运行时文件。DP8 使用 DSpark 5，CP8 使用 32K 分块和每卡 4096 token 的 MegaMoE 容量。关闭对应开关并重启即可恢复原来的视觉支持范围。
+
+在 20261227-2203 镜像的 DeepGEMM 2.1.0（`g0bf1ba`）中，每卡容量设为 4096 时，短输入可能出现重复输出。未改动插件的纯文本服务也能复现。独立八卡 FP8 MegaMoE 对照中，每卡 1、3、8、32 个 token 的输出与 BF16 参考的余弦相似度约 0.28～0.32。CP8 启动时设置 `DG_MEGA_CFG_ACTUAL=0`，按容量选择内核。抽测 25 种形状（每卡 1～4096 个 token），余弦相似度均高于 0.9988，相同输入跨卡和重复执行的结果一致。插件不强制设置此变量。
+
+EvalScope 1.16.0 通过 OpenAI 兼容接口流式评测。每套跑一轮，使用 `seed=42`、`reasoning_effort=max`、`temperature=1.0`、`top_p=0.95` 和 `repetition_penalty=1.05`。服务保留模型原生上下文 1,048,576。
+
+| EvalScope | Max tokens | Decode · DP8EP8 | Prefill · CP8EP8 |
+|---|---:|---:|---:|
+| HumanEval | 32,768 | 163/164 (99.39%) | 163/164 (99.39%) |
+| GPQA Diamond | 65,536 | 186/198 (93.94%) | 186/198 (93.94%) |
+| RealWorldQA | 49,152 | 643/765 (84.05%) | 640/765 (83.66%) |
+| MathVista testmini | 98,304 | 856/1,000 (85.60%) | 853/1,000 (85.30%) |
+
+逐条核对 4,254 条预测、判分与汇总报告，无缺题、重复或请求错误。DP8 在 HumanEval、GPQA Diamond、RealWorldQA 各有一题达到输出上限，CP8 在 GPQA Diamond 有一题达到上限。四题均未输出最终答案，按错误保留，单题复查不替换原分。
+
+两种配置均通过图文并发检查。CP8 的 32,768、32,769 和 65,543 token 检索请求均正确返回指定内容。`tests/runtime/test_dsv41_megamoe_vision.py` 覆盖开关、拓扑、权重检查和原有分支。`test_dsv41_mm_padding.py` 使用两组特征生成不同的图像占位值。本地 L0 和导览检查通过，镜像内视觉开关、图像占位和 CP 尾部布局共 13 项测试全部通过。 既有编码器和分离部署 CPU 测试依赖的宿主源码指纹不匹配，未执行。合入后新镜像、多机分离部署及其他量化配置尚待验证。
 
 ## 2026-12-28 MiniMax-H3 BF16 GEMM 支持任意尾行
 
